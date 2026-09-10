@@ -346,6 +346,7 @@ fn _build_otlp_request(
     method: hyper::Method,
     body: Bytes,
     gzip_encoded: bool,
+    token: Option<&str>,
 ) -> Result<Request<ReqBody>, String> {
     let (scheme, authority) =
         parse_otlp_endpoint().ok_or_else(|| "Failed to parse OTLP endpoint".to_string())?;
@@ -380,7 +381,7 @@ fn _build_otlp_request(
             );
         }
 
-        if let Some(token) = crate::config::get_dash0_token() {
+        if let Some(token) = token {
             if !token.is_empty() {
                 if let Ok(auth_val) =
                     header::HeaderValue::from_str(format!("Bearer {}", token).as_str())
@@ -411,10 +412,14 @@ async fn send_request(
     path: &str,
     item_count: usize,
     item_type: &str,
-    build: impl FnOnce() -> Option<Vec<u8>>,
-) {
-    if crate::config::get_dash0_token().is_none() {
-        return;
+) -> Result<(), ()> {
+    // Resolves the token if it isn't already cached (single-flight -- see
+    // `get_dash0_token`'s doc comment). On a fast-returning invocation whose
+    // export races ahead of the background prefetch, this is where the real
+    // Secrets Manager round trip actually happens.
+    let token = crate::config::get_dash0_token().await;
+    if token.is_none() {
+        return Ok(());
     }
     let encoding = ENCODE.lock().await;
     let Some(body) = build() else {
@@ -450,7 +455,13 @@ async fn send_request(
     let max_attempts = request_retries() + 1;
 
     for attempt in 1..=max_attempts {
-        let req = match _build_otlp_request(path, hyper::Method::POST, body.clone(), gzip_encoded) {
+        let req = match _build_otlp_request(
+            path,
+            method.clone(),
+            body.clone(),
+            gzip_encoded,
+            token.as_deref(),
+        ) {
             Ok(req) => req,
             Err(err) => {
                 tracing::error!(
@@ -876,7 +887,7 @@ mod tests {
         .encode_to_vec();
         let compressed = gzip(&original).expect("gzip should succeed");
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, compressed.clone().into(), true)
+        let req = _build_otlp_request("/v1/traces", Method::POST, compressed.clone(), true, None)
             .expect("request should build");
 
         // (a) Content-Encoding: gzip is set
@@ -919,7 +930,7 @@ mod tests {
         }
         .encode_to_vec();
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone().into(), false)
+        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone(), false, None)
             .expect("request should build");
 
         // No Content-Encoding header when compression is disabled
