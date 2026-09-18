@@ -1,11 +1,11 @@
 /*
- * `handler-resolution.test.ts` exercises `lambdaHandlerResolution.mjs` as source. Lambda
+ * `handler-resolution.test.ts` exercises `lambdaHandlerResolution` unbundled. Lambda
  * runs it bundled, and the bundler can change what it does: webpack 5.112 compiled
  * `createRequire(file).resolve(...)` into `(void 0).resolve(...)`, so the NODE_PATH
  * fallback threw inside its `try`, returned nothing, and the stale-handler-prefix
  * functions lost their handler span while every unit test stayed green.
  *
- * This bundles the module with the real `webpack.config.mjs` and runs the output under
+ * This bundles the built module (`npm run build`) with the real `webpack.config.mjs` and runs the output under
  * the same NODE_PATH condition. Both steps run in child processes: the config is ESM, and
  * NODE_PATH is only read at process start.
  */
@@ -30,12 +30,14 @@ if (stats.hasErrors()) {
 }
 `;
 
+// The entry is CommonJS (the distro's build output), so the ESM bundle exposes its exports
+// as the default export.
 const RESOLVE_SCRIPT = `
-const { resolveLambdaHandler } = await import(process.argv[1]);
+const { resolveLambdaHandler } = (await import(process.argv[1])).default;
 process.stdout.write(JSON.stringify(resolveLambdaHandler() ?? null));
 `;
 
-describe('lambdaHandlerResolution.mjs, bundled with webpack.config.mjs', () => {
+describe('lambdaHandlerResolution, bundled with webpack.config.mjs', () => {
   let workDir: string;
   let bundle: string;
 
@@ -44,7 +46,7 @@ describe('lambdaHandlerResolution.mjs, bundled with webpack.config.mjs', () => {
     const outDir = path.join(workDir, 'dist');
     execFileSync(
       process.execPath,
-      ['--input-type=module', '-e', BUNDLE_SCRIPT, './lambdaHandlerResolution.mjs', outDir],
+      ['--input-type=module', '-e', BUNDLE_SCRIPT, './distro/dist/src/lambdaHandlerResolution.js', outDir],
       { cwd: NODE_DIR, stdio: ['ignore', 'ignore', 'inherit'] }
     );
     bundle = path.join(outDir, 'init.mjs');

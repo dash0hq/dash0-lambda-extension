@@ -22,7 +22,8 @@ const { registerInstrumentations } = require('@opentelemetry/instrumentation');
 const { NodeTracerProvider } = require('@opentelemetry/sdk-trace-node');
 const { InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
 
-const { chooseHandlerWrapperByArity } = await import('../../lambdaHandlerArity.mjs');
+// Built by `npm run build`, like the distro modules `handler-resolution/` loads.
+const { chooseHandlerWrapperByArity } = require('../../distro/dist/src/lambdaHandlerArity.js');
 
 const HANDLER_STREAMING = Symbol.for('aws.lambda.runtime.handler.streaming');
 
