@@ -129,9 +129,11 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
 
     const ignoredHostnames = [new URL(traceEndpoint).hostname];
 
+    const lambdaInstrumentation = new Dash0AwsLambdaInstrumentation();
+
     const instrumentationsToInstall = [
       new Dash0AmqplibInstrumentation(),
-      new Dash0AwsLambdaInstrumentation(),
+      lambdaInstrumentation,
       new Dash0ExpressInstrumentation(),
       new Dash0GrpcInstrumentation(),
       new Dash0NestInstrumentation(),
@@ -233,7 +235,7 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
     /*
      * Registered after the library instrumentations above, which take their meter when they
      * are created: only metrics recorded by the application reach this provider. The
-     * aws-lambda instrumentation force-flushes it at handler exit (see `init.mjs`), so the
+     * aws-lambda instrumentation force-flushes it at handler exit (see `bindProviders`), so the
      * periodic export is only a fallback.
      */
     let meterConfig: MeterProviderOptions = {
@@ -256,6 +258,10 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
 
     const meterProvider = new MeterProvider(meterConfig);
     metrics.setGlobalMeterProvider(meterProvider);
+
+    // Must follow the providers' creation: see the method for why the Lambda
+    // instrumentation needs the providers themselves, not only the global ones.
+    lambdaInstrumentation.bindProviders(tracerProvider, meterProvider);
 
     /*
      * Debug, not info: `init.mjs` runs before the Lambda runtime patches `console`, so this line
