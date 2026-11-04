@@ -412,13 +412,14 @@ async fn send_request(
     path: &str,
     item_count: usize,
     item_type: &str,
-) -> Result<(), ()> {
-    // The first export resolves the token, including the Secrets Manager
-    // round trip when configured; later exports get the cached value.
-    let token = crate::config::get_dash0_token().await;
-    if token.is_none() {
-        return Ok(());
-    }
+    build: impl FnOnce() -> Option<Vec<u8>>,
+) {
+    // Normally resolved at startup; this resolves it only if that failed
+    // (a failed Secrets Manager call is retried here) and otherwise returns
+    // the cached value.
+    let Some(token) = crate::config::get_dash0_token().await else {
+        return;
+    };
     let encoding = ENCODE.lock().await;
     let Some(body) = build() else {
         return;
@@ -455,10 +456,10 @@ async fn send_request(
     for attempt in 1..=max_attempts {
         let req = match _build_otlp_request(
             path,
-            method.clone(),
+            hyper::Method::POST,
             body.clone(),
             gzip_encoded,
-            token.as_deref(),
+            Some(&token),
         ) {
             Ok(req) => req,
             Err(err) => {
@@ -885,8 +886,14 @@ mod tests {
         .encode_to_vec();
         let compressed = gzip(&original).expect("gzip should succeed");
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, compressed.clone(), true, None)
-            .expect("request should build");
+        let req = _build_otlp_request(
+            "/v1/traces",
+            Method::POST,
+            compressed.clone().into(),
+            true,
+            None,
+        )
+        .expect("request should build");
 
         // (a) Content-Encoding: gzip is set
         assert_eq!(
@@ -928,7 +935,7 @@ mod tests {
         }
         .encode_to_vec();
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone(), false, None)
+        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone().into(), false, None)
             .expect("request should build");
 
         // No Content-Encoding header when compression is disabled
@@ -950,7 +957,7 @@ mod tests {
     fn test_build_otlp_request_sets_bearer_token() {
         std::env::set_var("DASH0_ENDPOINT", "https://example.com:443/v1/traces");
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, vec![], false, Some("tok"))
+        let req = _build_otlp_request("/v1/traces", Method::POST, Bytes::new(), false, Some("tok"))
             .expect("request should build");
         assert_eq!(
             req.headers()
@@ -962,7 +969,7 @@ mod tests {
         );
 
         for token in [None, Some("")] {
-            let req = _build_otlp_request("/v1/traces", Method::POST, vec![], false, token)
+            let req = _build_otlp_request("/v1/traces", Method::POST, Bytes::new(), false, token)
                 .expect("request should build");
             assert!(req.headers().get(header::AUTHORIZATION).is_none());
         }
