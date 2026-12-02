@@ -14,6 +14,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED_SH="$SCRIPT_DIR/../shared.sh"
 RUST_MASKING="$SCRIPT_DIR/../../src/otlp/masking.rs"
+NODE_FETCH_MASKING="$SCRIPT_DIR/../node/distro/src/instrumentations/undici/responseBody.ts"
 
 DEFAULT_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*"]'
 
@@ -67,6 +68,11 @@ rust_rules="[$(sed -n '/DEFAULT_MASKING_PATTERNS: &\[&str\] = &\[/,/\];/p' "$RUS
   grep -o '"[^"]*"' | paste -sd, -)]"
 assert_eq "uses the same default rules as the Rust extension (src/otlp/masking.rs)" \
   "$DEFAULT_RULES" "$rust_rules"
+
+node_fetch_rules="[$(sed -n '/^const DEFAULT_RULES = \[/,/\];/p' "$NODE_FETCH_MASKING" |
+  grep -o "'[^']*'" | tr "'" '"' | paste -sd, -)]"
+assert_eq "uses the same default rules as the Node.js fetch response masker (responseBody.ts)" \
+  "$DEFAULT_RULES" "$node_fetch_rules"
 
 assert_eq "does not inject defaults over a legacy LUMIGO_BLACKLIST_REGEX" \
   "<unset>" "$(mapped LUMIGO_SECRET_MASKING_REGEX LUMIGO_BLACKLIST_REGEX='[".*x.*"]')"

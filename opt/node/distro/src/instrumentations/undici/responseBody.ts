@@ -20,9 +20,11 @@ let cachedSetting: string | undefined;
 type MaskingRules = RegExp | 'all' | null;
 let cachedRules: MaskingRules | undefined;
 
+// Used when no masking variable is set. Must match DASH0_DEFAULT_MASK_RULES in opt/shared.sh
+// and DEFAULT_MASKING_PATTERNS in src/otlp/masking.rs (checked by opt/test/shared.test.sh).
 const DEFAULT_RULES = [
   '.*pass.*', '.*key.*', '.*secret.*', '.*credential.*', '.*passphrase.*',
-  '.*token.*', '.*signature.*', '.*authorization.*',
+  '.*token.*', '.*signature.*', '.*authorization.*', '.*cookie.*',
 ];
 
 // Do not run arbitrary customer regexes on response-controlled keys. Even a small

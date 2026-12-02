@@ -120,8 +120,11 @@ const span = (attributes: Record<string, string> = {}): Span =>
  * Applies the mapped environment, loads the distro in a fresh module registry so
  * node-core builds its scrubbers from that environment, and captures every attribute.
  */
-const captureWith = (input: Record<string, string>, responseBody: unknown = fixtures.responseBody): Captured => {
-  const mapped = mapMaskingEnv(input);
+const captureWith = (input: Record<string, string>, responseBody: unknown = fixtures.responseBody): Captured =>
+  captureWithEnv(mapMaskingEnv(input), responseBody);
+
+/** Like `captureWith`, but with exactly the given masking environment, without `map_masking_env`. */
+const captureWithEnv = (mapped: Record<string, string>, responseBody: unknown = fixtures.responseBody): Captured => {
   const saved = { ...process.env };
   for (const key of Object.keys(process.env)) if (MASKING_ENV.test(key)) delete process.env[key];
   Object.assign(process.env, mapped);
@@ -256,6 +259,15 @@ describe('DASH0_MASK_* env vars → Node distro masking', () => {
     test('mask cookie and set-cookie headers', () => {
       expectMasked(captured, ['http.request.headers'], 'cookie');
       expectMasked(captured, ['http.response.headers'], 'set-cookie');
+    });
+
+    test('mask the same keys in the fetch response body when no masking variable is set at all', () => {
+      // Without map_masking_env no LUMIGO_* variable is set, so the fetch masker uses its own
+      // copy of the defaults (opt/test/shared.test.sh checks that copy against the others).
+      const unmapped = captureWithEnv({}, { password: 'r-pw', sessionCookie: 'session=abc', orderId: '42' });
+      expectMasked(unmapped, ['fetch.response.body'], 'password');
+      expectMasked(unmapped, ['fetch.response.body'], 'sessionCookie');
+      expectClear(unmapped, ['fetch.response.body'], 'orderId');
     });
 
     test('leave email and orderId in clear text', () => {
