@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED_SH="$SCRIPT_DIR/../shared.sh"
 RUST_MASKING="$SCRIPT_DIR/../../src/otlp/masking.rs"
 
-DEFAULT_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*"]'
+DEFAULT_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*"]'
 
 failures=0
 tests=0

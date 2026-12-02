@@ -215,7 +215,7 @@ Node.js distro to a local OTLP collector, with default masking rules:
 All examples use the same payloads. Each one has three kinds of keys:
 
 - `email`: personal data that isn't masked by default
-- `password`, `apiToken`, `authorization`: secrets that are masked by default
+- `password`, `apiToken`, `authorization`, `cookie`: secrets that are masked by default
 - `orderId`: data that is never masked
 
 <details>
@@ -235,6 +235,7 @@ All examples use the same payloads. Each one has three kinds of keys:
   "x-email": "jane@example.com",
   "x-password": "h-pw",
   "authorization": "Bearer abc",
+  "cookie": "session=abc",
   "x-signature": "sig",
   "x-orderid": "42"
 }
@@ -249,7 +250,7 @@ All examples use the same payloads. Each one has three kinds of keys:
 `http.response.headers`
 
 ```json
-{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "x-orderid": "42" }
+{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "set-cookie": "session=abc", "x-orderid": "42" }
 ```
 
 `http.response.body`
@@ -303,7 +304,7 @@ Python applies the defaults only to the payloads it masks (see the [table](#wher
 These patterns apply everywhere:
 
 ```json
-[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*"]
+[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*", ".*cookie.*"]
 ```
 
 `http.request.headers`
@@ -314,12 +315,21 @@ These patterns apply everywhere:
    "x-email": "jane@example.com",
 -  "x-password": "h-pw",
 -  "authorization": "Bearer abc",
+-  "cookie": "session=abc",
 -  "x-signature": "sig",
 +  "x-password": "****",
 +  "authorization": "****",
++  "cookie": "****",
 +  "x-signature": "****",
    "x-orderid": "42"
  }
+```
+
+`http.response.headers`
+
+```diff
+-{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "set-cookie": "session=abc", "x-orderid": "42" }
++{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "****", "set-cookie": "****", "x-orderid": "42" }
 ```
 
 `http.request.body`
@@ -344,7 +354,7 @@ These patterns apply everywhere:
  }
 ```
 
-The secrets are masked. The email address and the message body are not, because no default pattern matches them. The query, the response headers and body, and the consume body follow the same pattern.
+The secrets are masked. The email address and the message body are not, because no default pattern matches them. The query, the response body and the consume body follow the same pattern.
 
 ## `DASH0_MASK_RULES`
 
@@ -376,12 +386,13 @@ DASH0_MASK_RULES='[".*email.*"]'
 +  "x-email": "****",
    "x-password": "h-pw",
    "authorization": "Bearer abc",
+   "cookie": "session=abc",
    "x-signature": "sig",
    "x-orderid": "42"
  }
 ```
 
-The email address is masked everywhere. The password, token and `authorization` header are now **not** masked, because the defaults were replaced.
+The email address is masked everywhere. The password, token, `authorization` and `cookie` headers are now **not** masked, because the defaults were replaced.
 
 > [!WARNING]
 > The same list also applies to environment variables, unless you set [`DASH0_MASK_ENV_VARS`](#dash0_mask_env_vars). Without `.*key.*`, `.*secret.*` and `.*token.*`, the function's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are sent unmasked. Include the defaults, as in the next example.
@@ -393,7 +404,7 @@ The email address is masked everywhere. The password, token and `authorization` 
 Python applies the rules only to the payloads it masks, and doesn't capture the SQS receive below. Java applies them to the Lambda event, the return value and environment variables only.
 
 ```bash
-DASH0_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*email.*"]'
+DASH0_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*",".*email.*"]'
 ```
 
 `http.request.body`
@@ -594,12 +605,13 @@ DASH0_MASK_REQUEST_HEADERS='[".*email.*"]'
 +  "x-email": "****",
    "x-password": "h-pw",
    "authorization": "Bearer abc",
+   "cookie": "session=abc",
    "x-signature": "sig",
    "x-orderid": "42"
  }
 ```
 
-Be careful with this one: the `authorization` header is no longer masked. Include `".*authorization.*"` in the list to keep it masked.
+Be careful with this one: the `authorization` and `cookie` headers are no longer masked. Include `".*authorization.*"` and `".*cookie.*"` in the list to keep them masked.
 
 ### `all`
 
@@ -614,7 +626,7 @@ DASH0_MASK_REQUEST_HEADERS=all
 `http.request.headers`
 
 ```diff
--{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "x-signature": "sig", "x-orderid": "42" }
+-{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "cookie": "session=abc", "x-signature": "sig", "x-orderid": "42" }
 +"****"
 ```
 
@@ -633,11 +645,11 @@ DASH0_MASK_RESPONSE_HEADERS='[".*email.*"]'
 `http.response.headers`
 
 ```diff
--{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "x-orderid": "42" }
-+{ "content-type": "application/json", "x-email": "****", "x-password": "h-pw", "x-orderid": "42" }
+-{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "set-cookie": "session=abc", "x-orderid": "42" }
++{ "content-type": "application/json", "x-email": "****", "x-password": "h-pw", "set-cookie": "session=abc", "x-orderid": "42" }
 ```
 
-`all` works the same way as for request headers.
+As with request headers, the defaults no longer apply, so `set-cookie` is not masked. `all` works the same way as for request headers.
 
 ## `DASH0_MASK_QUERY_PARAMS`
 
@@ -688,8 +700,8 @@ DASH0_MASK_REQUEST_BODY='[".*email.*"]'
 `http.request.headers`: uses `DASH0_MASK_RULES`
 
 ```diff
--{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "x-signature": "sig", "x-orderid": "42" }
-+{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "x-signature": "sig", "x-orderid": "****" }
+-{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "cookie": "session=abc", "x-signature": "sig", "x-orderid": "42" }
++{ "content-type": "application/json", "x-email": "jane@example.com", "x-password": "h-pw", "authorization": "Bearer abc", "cookie": "session=abc", "x-signature": "sig", "x-orderid": "****" }
 ```
 
 ## `DASH0_MASK_ENV_VARS`
@@ -701,7 +713,7 @@ Sets the patterns for the environment variables the extension records as `proces
 The extension records every environment variable of the function, including the AWS credentials Lambda provides. Keep `.*key.*`, `.*secret.*` and `.*token.*` in your list, or `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are sent unmasked.
 
 ```bash
-DASH0_MASK_ENV_VARS='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*DATABASE_URL.*"]'
+DASH0_MASK_ENV_VARS='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*",".*DATABASE_URL.*"]'
 ```
 
 Resource attributes, with function environment `DATABASE_URL=postgres://app:pw@db/orders`, `DB_PASSWORD=hunter2`, `GITHUB_TOKEN=ghp_123`, `LOG_LEVEL=info`:
@@ -734,12 +746,16 @@ The extension masks the event your handler receives and the value it returns bef
  {
    "headers": {
 -    "Authorization": "Bearer eyJhbGciOi…",
+-    "Cookie": "session=abc",
 +    "Authorization": "****",
++    "Cookie": "****",
      "x-request-id": "7f3c"
    },
    "body": "{\"email\":\"jane@example.com\",\"password\":\"hunter2\"}"
  }
 ```
+
+The same patterns mask `multiValueHeaders`, the `cookies` array of HTTP API (v2) events, and the `Set-Cookie` header and `cookies` array of the return value.
 
 The API Gateway `body` is a string, so the extension doesn't look inside it, and the password in it is not masked. Add `"^body$"` to `DASH0_MASK_RULES` if the event body can contain secrets. The same applies to `rawQueryString`.
 
@@ -830,7 +846,7 @@ Python captures `SendMessage` as the bare `MessageBody` string and doesn't captu
 The SQS attributes are JSON objects, so you can mask the key that holds the message:
 
 ```bash
-DASH0_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*MessageBody.*","^Body$"]'
+DASH0_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*",".*MessageBody.*","^Body$"]'
 ```
 
 `messaging.publish.body`

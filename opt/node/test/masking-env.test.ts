@@ -76,6 +76,7 @@ const fixtures = {
     'x-email': 'jane@example.com',
     'x-password': 'h-pw',
     authorization: 'Bearer abc',
+    cookie: 'session=abc',
     'x-signature': 'sig',
     'x-orderid': '42',
   },
@@ -84,6 +85,7 @@ const fixtures = {
     'content-type': 'application/json',
     'x-email': 'jane@example.com',
     'x-password': 'h-pw',
+    'set-cookie': 'session=abc',
     'x-orderid': '42',
   },
   responseBody: { email: 'jane@example.com', password: 'r-pw', sessionToken: 's', orderId: '42' },
@@ -230,6 +232,7 @@ const DEFAULT_RULES = [
   '.*token.*',
   '.*signature.*',
   '.*authorization.*',
+  '.*cookie.*',
 ];
 
 describe('DASH0_MASK_* env vars → Node distro masking', () => {
@@ -248,6 +251,11 @@ describe('DASH0_MASK_* env vars → Node distro masking', () => {
       expectMasked(captured, ['http.response.body'], 'sessionToken');
       expectMasked(captured, ['http.request.headers'], 'authorization');
       expectMasked(captured, ['http.request.headers'], 'x-signature');
+    });
+
+    test('mask cookie and set-cookie headers', () => {
+      expectMasked(captured, ['http.request.headers'], 'cookie');
+      expectMasked(captured, ['http.response.headers'], 'set-cookie');
     });
 
     test('leave email and orderId in clear text', () => {
