@@ -98,8 +98,6 @@ async fn flush_if_needed(
     if is_invocation_end {
         // on shutdown/spindown wait for logs to arrive
         tokio::time::sleep(Duration::from_millis(200)).await;
-    } else {
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     crate::otlp::exporter::flush(invocation_id).await;
     crate::state::invocation_entry::delete_done_invocations();
