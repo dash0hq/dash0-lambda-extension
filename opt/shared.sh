@@ -36,7 +36,7 @@ setup_otel_env() {
 }
 
 # Default secret-masking patterns. Must match DEFAULT_MASKING_PATTERNS in src/otlp/masking.rs.
-DASH0_DEFAULT_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*"]'
+DASH0_DEFAULT_MASK_RULES='[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*cookie.*"]'
 
 # The Node and Python distros mask payloads with Lumigo's core libraries, which only read
 # LUMIGO_SECRET_MASKING_REGEX*, once, when they are first loaded. Map the documented

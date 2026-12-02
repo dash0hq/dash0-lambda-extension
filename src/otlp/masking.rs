@@ -25,6 +25,7 @@ static DEFAULT_MASKING_PATTERNS: &[&str] = &[
     ".*token.*",
     ".*signature.*",
     ".*authorization.*",
+    ".*cookie.*",
 ];
 
 static MASKING_RULES: OnceCell<MaskingRules> = OnceCell::new();
@@ -213,9 +214,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_masking_rules_has_eight_patterns() {
+    fn test_default_masking_rules_has_nine_patterns() {
         let rules = default_masking_rules();
-        assert_eq!(rules.global.len(), 8);
+        assert_eq!(rules.global.len(), 9);
     }
 
     #[test]
@@ -232,6 +233,9 @@ mod tests {
             "API_KEY",
             "Authorization",
             "x-amz-signature",
+            "Cookie",
+            "set-cookie",
+            "cookies",
         ];
 
         for key in sensitive_keys {
@@ -327,6 +331,88 @@ mod tests {
         let input = "not valid json";
         let result = mask_json_string(input);
         assert_eq!(result, input);
+    }
+
+    /// Credentials and session cookies in the headers of HTTP-triggered events and
+    /// responses are masked by default, in every shape Lambda delivers them. Every
+    /// sensitive value below contains "leaked"; `kept` must survive masking unchanged.
+    #[test]
+    fn test_default_rules_mask_credentials_in_http_trigger_payloads() {
+        let cases = [
+            // API Gateway REST API (payload v1): header names as the client sent them,
+            // in both `headers` and `multiValueHeaders`.
+            (
+                "REST API event",
+                r#"{"resource":"/orders","httpMethod":"GET",
+                    "headers":{"Authorization":"Bearer leaked-jwt","Proxy-Authorization":"Basic leaked-basic",
+                               "Cookie":"session=leaked-session","Host":"api.example.com"},
+                    "multiValueHeaders":{"Authorization":["Bearer leaked-jwt"],"Proxy-Authorization":["Basic leaked-basic"],
+                                         "Cookie":["session=leaked-session"],"Host":["api.example.com"]},
+                    "requestContext":{"requestId":"r-1"}}"#,
+                "api.example.com",
+            ),
+            // API Gateway HTTP API (payload v2) and Function URLs: lower-case header
+            // names, and the Cookie header moved to a top-level `cookies` array.
+            (
+                "HTTP API event",
+                r#"{"version":"2.0","routeKey":"GET /orders",
+                    "headers":{"authorization":"Bearer leaked-jwt","proxy-authorization":"Basic leaked-basic",
+                               "host":"api.example.com"},
+                    "cookies":["session=leaked-session","theme=leaked-theme"],
+                    "requestContext":{"requestId":"r-1"}}"#,
+                "api.example.com",
+            ),
+            // ALB with multi-value headers disabled: `headers` only.
+            (
+                "ALB event",
+                r#"{"requestContext":{"elb":{"targetGroupArn":"arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/tg/1"}},
+                    "headers":{"authorization":"Basic leaked-basic","cookie":"session=leaked-session",
+                               "host":"api.example.com"}}"#,
+                "api.example.com",
+            ),
+            // ALB with multi-value headers enabled: `multiValueHeaders` only.
+            (
+                "ALB event, multi-value headers",
+                r#"{"requestContext":{"elb":{"targetGroupArn":"arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/tg/1"}},
+                    "multiValueHeaders":{"authorization":["Basic leaked-basic"],"cookie":["session=leaked-session"],
+                                         "host":["api.example.com"]}}"#,
+                "api.example.com",
+            ),
+            // REST API return value: Set-Cookie in `headers` and `multiValueHeaders`.
+            (
+                "REST API return value",
+                r#"{"statusCode":200,
+                    "headers":{"Set-Cookie":"session=leaked-session","Content-Type":"application/json"},
+                    "multiValueHeaders":{"Set-Cookie":["session=leaked-session","theme=leaked-theme"]},
+                    "body":"{}"}"#,
+                "application/json",
+            ),
+            // HTTP API return value: a `cookies` array and a set-cookie header.
+            (
+                "HTTP API return value",
+                r#"{"statusCode":200,"cookies":["session=leaked-session"],
+                    "headers":{"set-cookie":"theme=leaked-theme","content-type":"application/json"},
+                    "body":"{}"}"#,
+                "application/json",
+            ),
+        ];
+
+        for (name, payload, kept) in cases {
+            let masked = mask_json_string(payload);
+            assert!(
+                !masked.contains("leaked"),
+                "{}: a sensitive value was not masked: {}",
+                name,
+                masked
+            );
+            assert!(
+                masked.contains(kept),
+                "{}: expected {:?} to stay unmasked: {}",
+                name,
+                kept,
+                masked
+            );
+        }
     }
 
     #[test]

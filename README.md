@@ -134,6 +134,7 @@ The extension masks sensitive data in the payloads it captures. Any JSON key mat
 - `.*token.*`
 - `.*signature.*`
 - `.*authorization.*`
+- `.*cookie.*`
 
 [Secret masking by example](docs/masking.md) shows what each option below does to the captured span attributes, with the payload before and after masking.
 
@@ -166,7 +167,7 @@ The payload and environment-variable settings below take a JSON array of regex p
 
 * `DASH0_MASK_RULES` - Patterns for all payloads. When set, this **replaces** the default patterns, so list the defaults too if you want to keep them.
 
-  Example: `DASH0_MASK_RULES='[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*", ".*email.*"]'`
+  Example: `DASH0_MASK_RULES='[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*", ".*cookie.*", ".*email.*"]'`
 
   This list also applies to environment variables unless `DASH0_MASK_ENV_VARS` is set. Keep `.*key.*`, `.*secret.*` and `.*token.*` in it, or the function's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are sent unmasked.
 
@@ -192,7 +193,7 @@ These override `DASH0_MASK_RULES` for one kind of payload captured by the auto-i
 
 Examples:
 - Never capture outgoing HTTP request bodies or sent SQS messages: `DASH0_MASK_REQUEST_BODY=all`. Received messages need `DASH0_MASK_RESPONSE_BODY=all`. The bodies of SQS messages that trigger your function are part of the Lambda event, which only `DASH0_MASK_RULES` covers.
-- Keep the defaults and also mask SQS message bodies: `DASH0_MASK_RULES='[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*", ".*MessageBody.*"]'`
+- Keep the defaults and also mask SQS message bodies: `DASH0_MASK_RULES='[".*pass.*", ".*key.*", ".*secret.*", ".*credential.*", ".*passphrase.*", ".*token.*", ".*signature.*", ".*authorization.*", ".*cookie.*", ".*MessageBody.*"]'`
 
 ## Manual Instrumentation
 
