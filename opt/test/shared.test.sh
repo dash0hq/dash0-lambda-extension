@@ -2,7 +2,8 @@
 #
 # Tests for opt/shared.sh, which every language wrapper sources before the runtime starts.
 #
-# Covers map_masking_env: mapping the documented DASH0_MASK_* variables onto the
+# Covers the resource attributes setup_otel_env puts in OTEL_RESOURCE_ATTRIBUTES, and
+# map_masking_env: mapping the documented DASH0_MASK_* variables onto the
 # LUMIGO_SECRET_MASKING_REGEX* variables read by the Node and Python distros. Whether the
 # mapped values then mask what each distro captures is tested in that distro's own suite
 # (e.g. opt/node/test/masking-env.test.ts).
@@ -135,6 +136,24 @@ for valid in '[]' '[ ]' '[".*a.*", ".*b.*"]' $'[\n  ".*a.*",\n  ".*b.*"\n]' '["^
   assert_eq "accepts the JSON array $valid" \
     "$valid" "$(mapped LUMIGO_SECRET_MASKING_REGEX DASH0_MASK_RULES="$valid")"
 done
+
+# --- resource attributes ----------------------------------------------------------------
+
+resource_attributes() {
+  env -i PATH="$PATH" "$@" \
+    bash -c 'source "$1" && setup_otel_env && printf "%s" "$OTEL_RESOURCE_ATTRIBUTES"' bash "$SHARED_SH"
+}
+
+assert_eq "sets the Lambda resource attributes, with cloud.platform spelled per the semantic conventions" \
+  "cloud.region=eu-central-1,cloud.provider=aws,cloud.platform=aws_lambda,faas.name=fn,faas.version=\$LATEST,faas.instance=stream" \
+  "$(resource_attributes AWS_REGION=eu-central-1 AWS_LAMBDA_FUNCTION_NAME=fn \
+    'AWS_LAMBDA_FUNCTION_VERSION=$LATEST' AWS_LAMBDA_LOG_STREAM_NAME=stream)"
+
+assert_eq "appends the user's OTEL_RESOURCE_ATTRIBUTES after the Lambda ones" \
+  "cloud.region=eu-central-1,cloud.provider=aws,cloud.platform=aws_lambda,faas.name=fn,faas.version=1,faas.instance=stream,cloud.platform=custom" \
+  "$(resource_attributes AWS_REGION=eu-central-1 AWS_LAMBDA_FUNCTION_NAME=fn \
+    AWS_LAMBDA_FUNCTION_VERSION=1 AWS_LAMBDA_LOG_STREAM_NAME=stream \
+    OTEL_RESOURCE_ATTRIBUTES=cloud.platform=custom)"
 
 # --- wiring -----------------------------------------------------------------------------
 
