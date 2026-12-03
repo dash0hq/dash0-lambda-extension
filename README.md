@@ -313,6 +313,9 @@ These attributes are added to the resource of span data:
 
 | Attribute | Type | Description |
 |---|---|---|
+| `cloud.platform` | string | Always set to `aws_lambda`. |
+| `cloud.resource_id` | string | The full ARN of the Lambda function. Not overwritten if the resource already has one. |
+| `cloud.account.id` | string | The AWS account ID. Not overwritten if the resource already has one. |
 | `service.name` | string | The service name, from `OTEL_SERVICE_NAME` or defaults to `unknown_service`. |
 | `process.environment_variable.<KEY>` | string | Lambda environment variables (with sensitive values masked). Added to the span resource. |
 

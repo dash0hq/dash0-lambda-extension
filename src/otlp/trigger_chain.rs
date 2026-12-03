@@ -514,8 +514,14 @@ fn extract_api_gateway_chain(json_val: &serde_json::Value) -> TriggerChainResult
 
         match (api_id, account_id, region, stage, method, path) {
             (Some(api), Some(acct), Some(reg), Some(stg), Some(m), Some(p)) => Some(format!(
-                "arn:aws:execute-api:{}:{}:{}/{}/{}{}",
-                reg, acct, api, stg, m, p
+                "arn:{}:execute-api:{}:{}:{}/{}/{}{}",
+                crate::state::global::aws_partition(reg),
+                reg,
+                acct,
+                api,
+                stg,
+                m,
+                p
             )),
             _ => None,
         }
@@ -844,6 +850,24 @@ mod tests {
         assert_eq!(
             result.hops[0].arn.as_deref(),
             Some("arn:aws:execute-api:eu-west-1:123456789:xyz789/$default/GET/users")
+        );
+    }
+
+    #[test]
+    fn api_gateway_arn_uses_the_partition_of_the_region() {
+        let payload = r#"{
+            "requestContext": {
+                "httpMethod": "POST", "path": "/orders",
+                "apiId": "abc123", "accountId": "123456789",
+                "stage": "prod",
+                "domainName": "abc123.execute-api.cn-north-1.amazonaws.com.cn"
+            }
+        }"#;
+
+        let result = extract_trigger_chain(payload);
+        assert_eq!(
+            result.hops[0].arn.as_deref(),
+            Some("arn:aws-cn:execute-api:cn-north-1:123456789:abc123/prod/POST/orders")
         );
     }
 

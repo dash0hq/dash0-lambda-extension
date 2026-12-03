@@ -315,28 +315,23 @@ fn extract_span_links(event_payload: &str) -> Vec<Link> {
     crate::otlp::span_link_extractor::extract_span_links(event_payload)
 }
 
-fn add_resource_attributes(span: &mut Span) {
+fn add_function_resource_attributes(resource_span: &mut ResourceSpans) {
     use crate::otlp::attributes::*;
-    let has_attribute = |span: &Span, key: &str| span.attributes.iter().any(|kv| kv.key == key);
-    if !has_attribute(span, CLOUD_ACCOUNT_ID) {
-        if let Some(account_id) = crate::state::global::get_account_id() {
-            span.attributes.push(KeyValue {
-                key: CLOUD_ACCOUNT_ID.to_string(),
-                value: Some(AnyValue {
-                    value: Some(Value::StringValue(account_id)),
-                }),
-            });
+    let resource = resource_span.resource.get_or_insert_with(Resource::default);
+    for (key, value) in [
+        (CLOUD_ACCOUNT_ID, crate::state::global::get_account_id()),
+        (CLOUD_RESOURCE_ID, crate::state::global::get_function_arn()),
+    ] {
+        let Some(value) = value else { continue };
+        if resource.attributes.iter().any(|kv| kv.key == key) {
+            continue;
         }
-    }
-    if !has_attribute(span, CLOUD_RESOURCE_ID) {
-        if let Some(function_arn) = crate::state::global::get_function_arn() {
-            span.attributes.push(KeyValue {
-                key: CLOUD_RESOURCE_ID.to_string(),
-                value: Some(AnyValue {
-                    value: Some(Value::StringValue(function_arn)),
-                }),
-            });
-        }
+        resource.attributes.push(KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(value)),
+            }),
+        });
     }
 }
 
@@ -873,6 +868,7 @@ pub fn process_trace_request(
     encoded_body: &mut Vec<u8>,
 ) {
     for resource_span in &mut decoded.resource_spans {
+        add_function_resource_attributes(resource_span);
         for scope_span in &mut resource_span.scope_spans {
             let is_lambda = scope_span
                 .scope
@@ -880,7 +876,6 @@ pub fn process_trace_request(
                 .map_or(false, |s| is_lambda_instrumentation_scope(&s.name));
 
             for span in &mut scope_span.spans {
-                add_resource_attributes(span);
                 let invocation_id = match extract_invocation_id(span) {
                     Some(id) if is_lambda || span.kind == SpanKind::Server as i32 => id,
                     _ => {
@@ -1542,9 +1537,26 @@ mod tests {
         invocation_entry::remove(invocation_id);
     }
 
+    fn string_attribute(key: &str, value: &str) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(value.to_string())),
+            }),
+        }
+    }
+
+    fn values_of<'a>(attributes: &'a [KeyValue], key: &str) -> Vec<&'a Value> {
+        attributes
+            .iter()
+            .filter(|kv| kv.key == key)
+            .filter_map(|kv| kv.value.as_ref().and_then(|v| v.value.as_ref()))
+            .collect()
+    }
+
     #[test]
     #[serial]
-    fn add_resource_attributes_does_not_duplicate_existing_keys() {
+    fn function_resource_attributes_keep_existing_resource_values() {
         use crate::otlp::attributes::{CLOUD_ACCOUNT_ID, CLOUD_RESOURCE_ID};
 
         crate::state::global::reset_for_tests();
@@ -1553,62 +1565,25 @@ mod tests {
             "arn:aws:lambda:us-east-1:999988887777:function:from-global",
         );
 
-        let mut span = Span {
+        let mut request = make_request_with_scope("checkout", Span::default());
+        request.resource_spans[0].resource = Some(Resource {
             attributes: vec![
-                KeyValue {
-                    key: CLOUD_ACCOUNT_ID.to_string(),
-                    value: Some(AnyValue {
-                        value: Some(Value::StringValue("preexisting-account".to_string())),
-                    }),
-                },
-                KeyValue {
-                    key: CLOUD_RESOURCE_ID.to_string(),
-                    value: Some(AnyValue {
-                        value: Some(Value::StringValue("preexisting-arn".to_string())),
-                    }),
-                },
+                string_attribute(CLOUD_ACCOUNT_ID, "preexisting-account"),
+                string_attribute(CLOUD_RESOURCE_ID, "preexisting-arn"),
             ],
             ..Default::default()
-        };
+        });
 
-        super::add_resource_attributes(&mut span);
+        super::process_trace_request(&mut request, &mut Vec::new(), &mut Vec::new());
 
-        let account_keys: Vec<&KeyValue> = span
-            .attributes
-            .iter()
-            .filter(|kv| kv.key == CLOUD_ACCOUNT_ID)
-            .collect();
+        let resource = request.resource_spans[0].resource.as_ref().unwrap();
         assert_eq!(
-            account_keys.len(),
-            1,
-            "cloud.account.id should not duplicate"
+            values_of(&resource.attributes, CLOUD_ACCOUNT_ID),
+            vec![&Value::StringValue("preexisting-account".to_string())]
         );
         assert_eq!(
-            account_keys[0]
-                .value
-                .as_ref()
-                .and_then(|v| v.value.as_ref()),
-            Some(&Value::StringValue("preexisting-account".to_string())),
-            "preexisting cloud.account.id should be preserved"
-        );
-
-        let resource_keys: Vec<&KeyValue> = span
-            .attributes
-            .iter()
-            .filter(|kv| kv.key == CLOUD_RESOURCE_ID)
-            .collect();
-        assert_eq!(
-            resource_keys.len(),
-            1,
-            "cloud.resource_id should not duplicate"
-        );
-        assert_eq!(
-            resource_keys[0]
-                .value
-                .as_ref()
-                .and_then(|v| v.value.as_ref()),
-            Some(&Value::StringValue("preexisting-arn".to_string())),
-            "preexisting cloud.resource_id should be preserved"
+            values_of(&resource.attributes, CLOUD_RESOURCE_ID),
+            vec![&Value::StringValue("preexisting-arn".to_string())]
         );
 
         crate::state::global::reset_for_tests();
@@ -1616,7 +1591,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn add_resource_attributes_adds_when_missing() {
+    fn function_resource_attributes_go_on_the_resource_not_the_spans() {
         use crate::otlp::attributes::{CLOUD_ACCOUNT_ID, CLOUD_RESOURCE_ID};
 
         crate::state::global::reset_for_tests();
@@ -1625,28 +1600,31 @@ mod tests {
             "arn:aws:lambda:us-east-1:111122223333:function:added",
         );
 
-        let mut span = Span::default();
-        super::add_resource_attributes(&mut span);
+        let mut request = make_request_with_scope("checkout", Span::default());
+        let mut without_resource = make_request_with_scope("checkout", Span::default());
+        without_resource.resource_spans[0].resource = None;
+        request
+            .resource_spans
+            .extend(without_resource.resource_spans);
 
-        let account = find_attribute(&span, CLOUD_ACCOUNT_ID)
-            .and_then(|v| v.value.as_ref())
-            .cloned();
-        assert_eq!(
-            account,
-            Some(Value::StringValue("111122223333".to_string())),
-            "cloud.account.id should be added from global state"
-        );
+        super::process_trace_request(&mut request, &mut Vec::new(), &mut Vec::new());
 
-        let resource = find_attribute(&span, CLOUD_RESOURCE_ID)
-            .and_then(|v| v.value.as_ref())
-            .cloned();
-        assert_eq!(
-            resource,
-            Some(Value::StringValue(
-                "arn:aws:lambda:us-east-1:111122223333:function:added".to_string()
-            )),
-            "cloud.resource_id should be added from global state"
-        );
+        for resource_span in &request.resource_spans {
+            let resource = resource_span.resource.as_ref().unwrap();
+            assert_eq!(
+                values_of(&resource.attributes, CLOUD_ACCOUNT_ID),
+                vec![&Value::StringValue("111122223333".to_string())]
+            );
+            assert_eq!(
+                values_of(&resource.attributes, CLOUD_RESOURCE_ID),
+                vec![&Value::StringValue(
+                    "arn:aws:lambda:us-east-1:111122223333:function:added".to_string()
+                )]
+            );
+            let span = &resource_span.scope_spans[0].spans[0];
+            assert!(find_attribute(span, CLOUD_ACCOUNT_ID).is_none());
+            assert!(find_attribute(span, CLOUD_RESOURCE_ID).is_none());
+        }
 
         crate::state::global::reset_for_tests();
     }
