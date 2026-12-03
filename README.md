@@ -116,6 +116,8 @@ The four `API_GATEWAY` variables below also apply to Application Load Balancer-t
 
 * `DASH0_CAPTURE_API_GATEWAY_QUERY_STRING` - When set to `true`, captures the request query string as `url.query` for API Gateway- and ALB-triggered invocations. Off by default: query strings can carry signed-URL tokens or other sensitive values. Default: `false`.
 
+* `DASH0_HTTP_4XX_AS_ERROR` - When set to `true`, a 4xx `statusCode` returned by an HTTP-triggered invocation (API Gateway, ALB, or a Function URL) marks the span as an error, the same as a 5xx. Off by default, following the OpenTelemetry HTTP semantic conventions. See [Span status](#span-status). Default: `false`.
+
 * `DASH0_DISABLE_PYTHON_DEPENDENCY_CHECK` - Python only. On startup, the Python distribution checks whether its own dependencies conflict with the versions installed in the function, and skips loading the auto-instrumentation if they do. When set to `true`, that check is skipped and the distribution loads regardless. Use this if the check reports a false positive; note that a real conflict may cause the function to fail at runtime. Default: `false`.
 
 * `DASH0_JAVA_SDK_SELF_METRICS_ENABLED` - Java only. When set to `true`, exports the OpenTelemetry SDK's self-metrics (`otlp.exporter.seen`, `otlp.exporter.exported`, `queueSize`, `processedSpans`, `processedLogs`). Default: `false`.
@@ -282,6 +284,18 @@ Request attributes and the response status code are captured unconditionally, si
 
 See [Configuration](#configuration) for the exact syntax of each variable.
 
+#### Span status
+
+The extension sets the span status from the `statusCode` in the handler's return payload, following the [OpenTelemetry HTTP semantic conventions for server spans](https://opentelemetry.io/docs/specs/semconv/http/http-spans/#status):
+
+* **5xx, or a code outside 100-599** - status `ERROR` with the status code as its message, `error.type` set to the status code (e.g. `"503"`), and an `exception` event. The event's `exception.message` is taken from the `error`, `message` or `errorMessage` field of a JSON response body, or else the body itself, after [masking](#secret-masking).
+* **4xx** - status stays `UNSET` and no `exception` event is added: the function handled the request as designed, and the client sent a request it couldn't serve. `http.response.status_code` still records the code, so 4xx responses remain queryable. To mark them as errors too, set `DASH0_HTTP_4XX_AS_ERROR=true`.
+* **1xx-3xx** - status stays `UNSET`.
+
+This applies to both the handler span and the SERVER span that the extension builds for the invocation. Other triggers, such as SQS or EventBridge, get no status from a `statusCode` field in the return value: Lambda ignores it for them. An unhandled error or a timeout marks the span as an error regardless of the trigger.
+
+The response body that `exception.message` comes from is also in the `lambda_return_value` [payload log record](docs/masking.md#payload-log-records) of the invocation, for 4xx responses too.
+
 ### Span Attributes
 
 The following attributes are added to spans by the extension (if relevant):
@@ -304,6 +318,7 @@ The following attributes are added to spans by the extension (if relevant):
 | `client.address` | string | The caller's source IP. API Gateway- and ALB-triggered invocations only. |
 | `network.protocol.version` | string | The HTTP protocol version (e.g. `1.1`). API Gateway-triggered invocations only - ALB reports no protocol. |
 | `http.response.status_code` | int | The `statusCode` from the handler's return payload. API Gateway- and ALB-triggered invocations only. |
+| `error.type` | string | The response status code, when it marks the span as an error. See [Span status](#span-status). |
 
 See [API Gateway and Application Load Balancer](#api-gateway-and-application-load-balancer) above for how these are derived per trigger type, and which related attributes are opt-in.
 

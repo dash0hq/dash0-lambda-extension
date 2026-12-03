@@ -94,8 +94,9 @@ pub fn build_synthetic_trace(
         span_name = name;
     }
 
+    let is_http = is_http_invocation(invocation_id);
     if let Some(return_value) = return_value {
-        if is_http_invocation(invocation_id) {
+        if is_http {
             attributes.extend(extract_http_response_attributes(return_value));
         }
     }
@@ -113,7 +114,7 @@ pub fn build_synthetic_trace(
         None => (vec![], Default::default()),
     };
 
-    let span = Span {
+    let mut span = Span {
         trace_id,
         span_id,
         parent_span_id,
@@ -127,6 +128,18 @@ pub fn build_synthetic_trace(
         status: Some(status),
         ..Default::default()
     };
+
+    // An unhandled error takes precedence; otherwise an HTTP-triggered
+    // invocation's response status decides, as on the SDK's handler span.
+    if span.events.is_empty() && is_http {
+        if let Some(json_val) =
+            return_value.and_then(|ret| serde_json::from_str::<serde_json::Value>(ret).ok())
+        {
+            if let Some(status_code) = http_error_status_code(&json_val) {
+                apply_status_code_error(&mut span, &json_val, status_code);
+            }
+        }
+    }
 
     store_handler_span_data(&span, invocation_id);
 
@@ -255,40 +268,6 @@ fn create_exception_event(
                     },
                     typ.to_string(),
                 ));
-            }
-
-            if let Some(status_code) = json_val.get("statusCode").and_then(|v| v.as_i64()) {
-                if status_code >= 400 {
-                    let message = extract_error_message_from_status_code(&json_val, status_code);
-                    return Some((
-                        Event {
-                            time_unix_nano: now_nanos,
-                            name: "exception".to_string(),
-                            attributes: vec![
-                                KeyValue {
-                                    key: crate::otlp::attributes::EXCEPTION_TYPE.to_string(),
-                                    value: Some(AnyValue {
-                                        value: Some(Value::StringValue(status_code.to_string())),
-                                    }),
-                                },
-                                KeyValue {
-                                    key: crate::otlp::attributes::EXCEPTION_MESSAGE.to_string(),
-                                    value: Some(AnyValue {
-                                        value: Some(Value::StringValue(message.clone())),
-                                    }),
-                                },
-                                KeyValue {
-                                    key: crate::otlp::attributes::EXCEPTION_ESCAPED.to_string(),
-                                    value: Some(AnyValue {
-                                        value: Some(Value::StringValue("False".to_string())),
-                                    }),
-                                },
-                            ],
-                            ..Default::default()
-                        },
-                        status_code.to_string(),
-                    ));
-                }
             }
         }
     }
@@ -681,10 +660,9 @@ fn reparent_to_root_span(span: &mut Span, invocation_id: &str) {
     }
 }
 
-/// For traced invocations: adds `http.response.status_code` (and, if
-/// configured, response headers) to the handler span for any Lambda proxy
-/// return payload, and additionally marks the span as an error with an
-/// exception event when `statusCode >= 400`.
+/// For traced HTTP-triggered invocations: adds `http.response.status_code`
+/// (and, if configured, response headers) to the handler span, and marks the
+/// span as an error when `http_error_status_code` says the status is one.
 /// Called from the response proxy after the return value is captured.
 pub fn apply_return_value_error_to_stored_traces(invocation_id: &str, return_value: &str) {
     let json_val = match serde_json::from_str::<serde_json::Value>(return_value) {
@@ -692,19 +670,22 @@ pub fn apply_return_value_error_to_stored_traces(invocation_id: &str, return_val
         Err(_) => return,
     };
 
-    let status_code = match json_val.get("statusCode").and_then(|v| v.as_i64()) {
-        Some(code) => code,
-        None => return,
-    };
-    // Only API Gateway-triggered invocations get http.response.status_code /
-    // response headers — a `statusCode` field in the return value alone
-    // doesn't mean this was an HTTP response (e.g. SQS/EventBridge consumers
-    // in this codebase's own test fixtures happen to return one too).
-    let response_attributes = if is_http_invocation(invocation_id) {
-        extract_http_response_attributes(return_value)
-    } else {
-        Vec::new()
-    };
+    if json_val
+        .get("statusCode")
+        .and_then(|v| v.as_i64())
+        .is_none()
+    {
+        return;
+    }
+    // A `statusCode` field in the return value alone doesn't mean this was an
+    // HTTP response: SQS or EventBridge consumers can return one too, and
+    // Lambda ignores it. Those invocations get neither the response
+    // attributes nor a status derived from it.
+    if !is_http_invocation(invocation_id) {
+        return;
+    }
+    let response_attributes = extract_http_response_attributes(return_value);
+    let error_status_code = http_error_status_code(&json_val);
 
     let mut handler_span_data: Option<(Vec<KeyValue>, Option<Status>)> = None;
     // Identifies the handler span outside the Lambda instrumentation scopes;
@@ -729,7 +710,7 @@ pub fn apply_return_value_error_to_stored_traces(invocation_id: &str, return_val
                                 continue;
                             }
                             span.attributes.extend(response_attributes.clone());
-                            if status_code >= 400 {
+                            if let Some(status_code) = error_status_code {
                                 apply_status_code_error(span, &json_val, status_code);
                             }
                             handler_span_data =
@@ -754,7 +735,20 @@ pub fn apply_return_value_error_to_stored_traces(invocation_id: &str, return_val
     }
 }
 
-/// Extracts the error message from a Lambda return value JSON that has a statusCode >= 400.
+/// The `statusCode` of an HTTP-triggered invocation's return value, if it
+/// marks the handler span as an error. The HTTP semantic conventions set
+/// SERVER spans to `ERROR` only for 5xx and for codes outside the valid
+/// range, and leave 4xx `UNSET`, since the server handled the request as
+/// designed. `DASH0_HTTP_4XX_AS_ERROR` adds 4xx. Callers check that the
+/// invocation is HTTP-triggered first.
+fn http_error_status_code(json_val: &serde_json::Value) -> Option<i64> {
+    let status_code = json_val.get("statusCode")?.as_i64()?;
+    let is_error = !(100..500).contains(&status_code)
+        || (status_code >= 400 && crate::config::user::is_http_4xx_as_error_enabled());
+    is_error.then_some(status_code)
+}
+
+/// Extracts the error message from a Lambda return value JSON whose `statusCode` marks an error.
 /// Tries to parse the `body` field as JSON and look for `error`, `message`, or `errorMessage`;
 /// falls back to the raw body string, or `"HTTP {status_code}"` if body is empty.
 fn extract_error_message_from_status_code(
@@ -782,6 +776,9 @@ fn extract_error_message_from_status_code(
         })
 }
 
+/// Marks the handler span as an error from its response status code: sets
+/// the status and `error.type` (the status code as a string, per the HTTP
+/// semantic conventions), and adds an exception event.
 fn apply_status_code_error(span: &mut Span, json_val: &serde_json::Value, status_code: i64) {
     let message = extract_error_message_from_status_code(json_val, status_code);
 
@@ -790,6 +787,19 @@ fn apply_status_code_error(span: &mut Span, json_val: &serde_json::Value, status
         message: status_code.to_string(),
         ..Default::default()
     });
+
+    if !span
+        .attributes
+        .iter()
+        .any(|kv| kv.key == crate::otlp::attributes::ERROR_TYPE)
+    {
+        span.attributes.push(KeyValue {
+            key: crate::otlp::attributes::ERROR_TYPE.to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(status_code.to_string())),
+            }),
+        });
+    }
 
     span.events.push(Event {
         time_unix_nano: span.end_time_unix_nano,
@@ -923,6 +933,22 @@ mod tests {
             .iter()
             .find(|kv| kv.key == key)
             .and_then(|kv| kv.value.as_ref())
+    }
+
+    /// A minimal API Gateway REST API (v1) proxy integration event.
+    const API_GATEWAY_EVENT: &str = r#"{"httpMethod":"GET","path":"/","requestContext":{}}"#;
+
+    fn status_code_of(span: &Span) -> i32 {
+        span.status
+            .as_ref()
+            .map_or(StatusCode::Unset as i32, |s| s.code)
+    }
+
+    fn string_attribute(span: &Span, key: &str) -> Option<String> {
+        find_attribute(span, key).and_then(|v| match &v.value {
+            Some(Value::StringValue(s)) => Some(s.clone()),
+            _ => None,
+        })
     }
 
     fn store_event_payload(invocation_id: &str, payload: &str) {
@@ -1805,51 +1831,134 @@ mod tests {
         assert_eq!(stack_attr, Some("stack1stack2".to_string()));
     }
 
+    /// The SERVER span the extension builds copies the handler span's status
+    /// and attributes, so it follows the same rule.
     #[test]
-    fn create_exception_event_from_status_code() {
-        let error_type = None;
-        let return_value = Some(r#"{"statusCode": 500, "body": "Internal Server Error"}"#);
-        let now = 1122334455;
-
-        let (event, err_type) = super::create_exception_event(error_type, return_value, now)
-            .expect("should create event");
-
-        assert_eq!(err_type, "500");
-        assert_eq!(event.name, "exception");
-        assert_eq!(event.time_unix_nano, now);
-
-        let type_attr = event
-            .attributes
-            .iter()
-            .find(|kv| kv.key == "exception.type")
-            .and_then(|kv| kv.value.as_ref())
-            .and_then(|v| match &v.value {
-                Some(Value::StringValue(s)) => Some(s.clone()),
-                _ => None,
+    #[serial]
+    fn server_span_follows_handler_status() {
+        for (status_code, expect_error) in [(404, false), (500, true)] {
+            let invocation_id = format!("inv-server-span-{status_code}");
+            store_event_payload(&invocation_id, API_GATEWAY_EVENT);
+            let mut span = make_span_with_invocation(&invocation_id);
+            span.trace_id = vec![0xCD; 16];
+            span.span_id = vec![0xAB; 8];
+            store_lambda_trace(&invocation_id, span);
+            invocation_entry::update(&invocation_id, |entry| {
+                entry.trace_id = Some("cd".repeat(16));
+                entry.root_span_id = Some("ef".repeat(8));
+                entry.start_time = 1.0;
             });
-        assert_eq!(type_attr, Some("500".to_string()));
 
-        let msg_attr = event
-            .attributes
-            .iter()
-            .find(|kv| kv.key == "exception.message")
-            .and_then(|kv| kv.value.as_ref())
-            .and_then(|v| match &v.value {
-                Some(Value::StringValue(s)) => Some(s.clone()),
-                _ => None,
-            });
-        assert_eq!(msg_attr, Some("Internal Server Error".to_string()));
+            let return_value = format!(r#"{{"statusCode": {status_code}}}"#);
+            super::apply_return_value_error_to_stored_traces(&invocation_id, &return_value);
 
-        let escaped_attr = event
-            .attributes
-            .iter()
-            .find(|kv| kv.key == "exception.escaped")
-            .and_then(|kv| kv.value.as_ref())
-            .and_then(|v| match &v.value {
-                Some(Value::StringValue(s)) => Some(s.clone()),
-                _ => None,
-            });
-        assert_eq!(escaped_attr, Some("False".to_string()));
+            let trace = crate::otlp::span_creation::create_spans(&invocation_id, true, false)
+                .expect("should build the SERVER span");
+            let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
+            let server = decoded.resource_spans[0].scope_spans[0]
+                .spans
+                .iter()
+                .find(|s| s.kind == SpanKind::Server as i32)
+                .expect("SERVER span");
+            if expect_error {
+                assert_eq!(status_code_of(server), StatusCode::Error as i32);
+                assert_eq!(
+                    string_attribute(server, "error.type"),
+                    Some("500".to_string())
+                );
+            } else {
+                assert_eq!(status_code_of(server), StatusCode::Unset as i32);
+                assert_eq!(string_attribute(server, "error.type"), None);
+            }
+            assert!(find_attribute(server, "http.response.status_code").is_some());
+            invocation_entry::remove(&invocation_id);
+        }
+    }
+
+    /// The synthetic handler span follows the same status rule as the SDK's.
+    #[test]
+    #[serial]
+    fn build_synthetic_trace_derives_status_from_http_status_code() {
+        let sqs_event = r#"{"Records":[{"eventSource":"aws:sqs","body":"hello"}]}"#;
+        for (event, status_code, expect_error) in [
+            (API_GATEWAY_EVENT, 500, true),
+            (API_GATEWAY_EVENT, 404, false),
+            (sqs_event, 500, false),
+        ] {
+            let invocation_id = format!("inv-synthetic-{status_code}-{expect_error}");
+            store_event_payload(&invocation_id, event);
+            let return_value =
+                format!(r#"{{"statusCode": {status_code}, "body": "Internal Server Error"}}"#);
+
+            let trace = build_synthetic_trace(&invocation_id, None, Some(&return_value), &[])
+                .expect("should build synthetic trace");
+            let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
+            let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
+
+            if expect_error {
+                let status = span.status.as_ref().expect("status should be set");
+                assert_eq!(status.code, StatusCode::Error as i32, "{invocation_id}");
+                assert_eq!(status.message, status_code.to_string());
+                assert_eq!(
+                    string_attribute(span, "error.type"),
+                    Some(status_code.to_string())
+                );
+                let exception = &span.events[0];
+                assert_eq!(exception.name, "exception");
+                assert_eq!(exception.time_unix_nano, span.end_time_unix_nano);
+                let attr = |key: &str| {
+                    exception
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key == key)
+                        .and_then(|kv| kv.value.as_ref())
+                        .and_then(|v| match &v.value {
+                            Some(Value::StringValue(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                };
+                assert_eq!(attr("exception.type"), Some(status_code.to_string()));
+                assert_eq!(
+                    attr("exception.message"),
+                    Some("Internal Server Error".to_string())
+                );
+                assert_eq!(attr("exception.escaped"), Some("False".to_string()));
+            } else {
+                assert_eq!(
+                    status_code_of(span),
+                    StatusCode::Unset as i32,
+                    "{invocation_id}"
+                );
+                assert!(span.events.is_empty(), "{invocation_id}");
+                assert_eq!(
+                    string_attribute(span, "error.type"),
+                    None,
+                    "{invocation_id}"
+                );
+            }
+            invocation_entry::remove(&invocation_id);
+        }
+    }
+
+    /// An unhandled error wins over the response status code.
+    #[test]
+    #[serial]
+    fn build_synthetic_trace_prefers_unhandled_error_over_status_code() {
+        let invocation_id = "inv-synthetic-timeout-with-500";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
+        let trace = build_synthetic_trace(
+            invocation_id,
+            Some("timeout"),
+            Some(r#"{"statusCode": 500}"#),
+            &[],
+        )
+        .expect("should build synthetic trace");
+        let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
+        let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(span.status.as_ref().unwrap().message, "timeout");
+        assert_eq!(span.events.len(), 1);
+        assert_eq!(string_attribute(span, "error.type"), None);
+        invocation_entry::remove(invocation_id);
     }
 
     // --- get_trace_span_ids tests ---
@@ -2707,6 +2816,7 @@ mod tests {
     #[serial]
     fn apply_return_value_error_marks_500_on_stored_trace() {
         let invocation_id = "inv-return-500";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
         let mut span = make_span_with_invocation(invocation_id);
         span.end_time_unix_nano = 999;
         store_lambda_trace(invocation_id, span);
@@ -2722,6 +2832,10 @@ mod tests {
         let status = span.status.as_ref().expect("status should be set");
         assert_eq!(status.code, StatusCode::Error as i32);
         assert_eq!(status.message, "500");
+        assert_eq!(
+            string_attribute(span, "error.type"),
+            Some("500".to_string())
+        );
 
         // exception event should be present
         let exception = span
@@ -2761,6 +2875,7 @@ mod tests {
     #[serial]
     fn apply_return_value_error_marks_handler_span_in_any_scope() {
         let invocation_id = "inv-return-any-scope";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
         let mut handler = make_span_with_invocation(invocation_id);
         handler.kind = SpanKind::Server as i32;
         handler.span_id = vec![0xDD; 8];
@@ -2805,23 +2920,146 @@ mod tests {
         invocation_entry::remove(invocation_id);
     }
 
+    /// The HTTP semantic conventions leave SERVER spans UNSET for 4xx: the
+    /// server handled the request as designed.
     #[test]
     #[serial]
-    fn apply_return_value_error_marks_400_on_stored_trace() {
-        let invocation_id = "inv-return-400";
-        let mut span = make_span_with_invocation(invocation_id);
-        span.end_time_unix_nano = 888;
-        store_lambda_trace(invocation_id, span);
+    fn apply_return_value_error_leaves_4xx_unset_on_stored_trace() {
+        for status_code in [400, 401, 404, 499] {
+            let invocation_id = format!("inv-return-{status_code}");
+            store_event_payload(&invocation_id, API_GATEWAY_EVENT);
+            store_lambda_trace(&invocation_id, make_span_with_invocation(&invocation_id));
 
-        let return_value = r#"{"statusCode": 400, "body": "Bad Request"}"#;
-        super::apply_return_value_error_to_stored_traces(invocation_id, return_value);
+            let return_value = format!(r#"{{"statusCode": {status_code}, "body": "Bad Request"}}"#);
+            super::apply_return_value_error_to_stored_traces(&invocation_id, &return_value);
+
+            let decoded = decode_stored_traces(&invocation_id);
+            let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
+            assert_eq!(
+                status_code_of(span),
+                StatusCode::Unset as i32,
+                "{status_code}"
+            );
+            assert!(span.events.is_empty(), "{status_code}: no exception event");
+            assert_eq!(string_attribute(span, "error.type"), None, "{status_code}");
+            assert!(
+                find_attribute(span, "http.response.status_code").is_some(),
+                "{status_code}: the status code itself is still recorded"
+            );
+            invocation_entry::remove(&invocation_id);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn apply_return_value_error_marks_4xx_when_opted_in() {
+        std::env::set_var("DASH0_HTTP_4XX_AS_ERROR", "true");
+        let invocation_id = "inv-return-404-opt-in";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
+        store_lambda_trace(invocation_id, make_span_with_invocation(invocation_id));
+
+        super::apply_return_value_error_to_stored_traces(
+            invocation_id,
+            r#"{"statusCode": 404, "body": "{\"message\": \"Not Found\"}"}"#,
+        );
+        std::env::remove_var("DASH0_HTTP_4XX_AS_ERROR");
 
         let decoded = decode_stored_traces(invocation_id);
         let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
-
         let status = span.status.as_ref().expect("status should be set");
         assert_eq!(status.code, StatusCode::Error as i32);
-        assert_eq!(status.message, "400");
+        assert_eq!(status.message, "404");
+        assert_eq!(
+            string_attribute(span, "error.type"),
+            Some("404".to_string())
+        );
+        let exception = span
+            .events
+            .iter()
+            .find(|e| e.name == "exception")
+            .expect("exception event should exist");
+        let message = exception
+            .attributes
+            .iter()
+            .find(|kv| kv.key == "exception.message")
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| match &v.value {
+                Some(Value::StringValue(s)) => Some(s.clone()),
+                _ => None,
+            });
+        assert_eq!(message, Some("Not Found".to_string()));
+        invocation_entry::remove(invocation_id);
+    }
+
+    /// 5xx and codes outside the valid range (100-599) are errors; the
+    /// opt-in setting adds 4xx and nothing else.
+    #[test]
+    #[serial]
+    fn http_error_status_code_boundaries() {
+        let is_error = |status_code: i64| {
+            super::http_error_status_code(&serde_json::json!({ "statusCode": status_code }))
+                .is_some()
+        };
+        for (status_code, default, opted_in) in [
+            (99, true, true),
+            (100, false, false),
+            (200, false, false),
+            (399, false, false),
+            (400, false, true),
+            (499, false, true),
+            (500, true, true),
+            (599, true, true),
+            (600, true, true),
+        ] {
+            assert_eq!(is_error(status_code), default, "{status_code}");
+            std::env::set_var("DASH0_HTTP_4XX_AS_ERROR", "true");
+            assert_eq!(is_error(status_code), opted_in, "{status_code} opted in");
+            std::env::remove_var("DASH0_HTTP_4XX_AS_ERROR");
+        }
+        assert!(super::http_error_status_code(&serde_json::json!({})).is_none());
+        assert!(
+            super::http_error_status_code(&serde_json::json!({ "statusCode": "500" })).is_none(),
+            "a non-numeric statusCode is not an HTTP status, as for http.response.status_code"
+        );
+    }
+
+    /// Lambda ignores a `statusCode` returned by a non-HTTP trigger, so it
+    /// must not mark the span as an error, with or without the opt-in.
+    #[test]
+    #[serial]
+    fn apply_return_value_error_ignores_status_code_for_non_http_triggers() {
+        for opted_in in [false, true] {
+            if opted_in {
+                std::env::set_var("DASH0_HTTP_4XX_AS_ERROR", "true");
+            }
+            for status_code in [404, 500] {
+                let invocation_id = format!("inv-return-sqs-{status_code}-{opted_in}");
+                store_event_payload(
+                    &invocation_id,
+                    r#"{"Records":[{"eventSource":"aws:sqs","body":"hello"}]}"#,
+                );
+                store_lambda_trace(&invocation_id, make_span_with_invocation(&invocation_id));
+
+                let return_value = format!(r#"{{"statusCode": {status_code}, "body": "failed"}}"#);
+                super::apply_return_value_error_to_stored_traces(&invocation_id, &return_value);
+
+                let decoded = decode_stored_traces(&invocation_id);
+                let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
+                assert_eq!(
+                    status_code_of(span),
+                    StatusCode::Unset as i32,
+                    "{invocation_id}"
+                );
+                assert!(span.events.is_empty(), "{invocation_id}");
+                assert_eq!(
+                    string_attribute(span, "error.type"),
+                    None,
+                    "{invocation_id}"
+                );
+                invocation_entry::remove(&invocation_id);
+            }
+            std::env::remove_var("DASH0_HTTP_4XX_AS_ERROR");
+        }
     }
 
     #[test]
@@ -2900,6 +3138,7 @@ mod tests {
     #[serial]
     fn apply_return_value_error_with_no_body() {
         let invocation_id = "inv-return-502-nobody";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
         let span = make_span_with_invocation(invocation_id);
         store_lambda_trace(invocation_id, span);
 
@@ -2918,6 +3157,7 @@ mod tests {
     #[serial]
     fn apply_return_value_error_skips_non_lambda_scopes() {
         let invocation_id = "inv-return-500-nonlambda";
+        store_event_payload(invocation_id, API_GATEWAY_EVENT);
 
         // Store a trace with a non-lambda scope
         let span = make_span_with_invocation(invocation_id);
