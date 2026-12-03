@@ -18,6 +18,7 @@ pub const EXCEPTION_TYPE: &str = "exception.type";
 pub const EXCEPTION_MESSAGE: &str = "exception.message";
 pub const EXCEPTION_ESCAPED: &str = "exception.escaped";
 pub const EXCEPTION_STACKTRACE: &str = "exception.stacktrace";
+pub const ERROR_TYPE: &str = "error.type";
 
 // HTTP attributes
 pub const HTTP_REQUEST_BODY: &str = "http.request.body";
