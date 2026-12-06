@@ -15,7 +15,8 @@ import {InvokeCommand, LambdaClient} from "@aws-sdk/client-lambda";
 // unset severity (severityNumber 0, empty severityText) -- e.g. an unparsed log line.
 // `severityNumber`, when set, is also asserted (the backend sets only the number when it
 // infers severity from a JSON body).
-export type LogToCheck = { message: string; severity?: string; severityNumber?: number; isJson?: boolean; spanId?: string; attributes?: Record<string, string> };
+// `absent: true` asserts that no log record contains `message`.
+export type LogToCheck = { message: string; severity?: string; severityNumber?: number; isJson?: boolean; spanId?: string; attributes?: Record<string, string>; absent?: boolean };
 
 export const RESOURCE_PREFIX = process.env.RESOURCE_PREFIX ?? '';
 
@@ -275,6 +276,7 @@ export const checkLogs = async ({
                 if (!matched) {
                     continue;
                 }
+                expect(matchedCheck?.absent, `Unexpected log: ${logRecord.body?.stringValue}`).not.toBe(true);
 
                 // Verify trace/span IDs
                 if (matchedSpanId) {
@@ -307,7 +309,7 @@ export const checkLogs = async ({
                     }
                 }
             }
-            for (const logToCheck of logsToBeChecked) {
+            for (const logToCheck of logsToBeChecked.filter(l => !l.absent)) {
                 expect(logsToBeCheckedCount[logToCheck.message], `Log not found: ${logToCheck.message}`).toBeTruthy();
             }
             break;
