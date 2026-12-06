@@ -62,6 +62,26 @@ def auto_load(_: Any) -> None:
     # to the init() call at the end of this file.
 
 
+class _GlobalMeterProviderFlush:
+    """
+    Passed to AwsLambdaInstrumentor as its meter provider. The instrumentation
+    calls only `force_flush` on it, at the end of each invocation. That stops
+    its "MeterProvider was missing `force_flush`" warning when no SDK provider
+    is registered.
+
+    The global provider is looked up on each call, not cached, so a provider
+    the function's code registers after the distro loads is still flushed.
+    """
+
+    def force_flush(self, timeout_millis: float = 10_000) -> bool:
+        from opentelemetry import metrics
+
+        provider = metrics.get_meter_provider()
+        if hasattr(provider, "force_flush"):
+            return provider.force_flush(timeout_millis)
+        return True
+
+
 def init() -> Dict[str, Any]:
     """Initialize the Dash0 OpenTelemetry distribution."""
 
@@ -149,7 +169,7 @@ def init() -> Dict[str, Any]:
 
     trace.set_tracer_provider(tracer_provider)
 
-    AwsLambdaInstrumentor().instrument()
+    AwsLambdaInstrumentor().instrument(meter_provider=_GlobalMeterProviderFlush())
 
     return {"tracer_provider": tracer_provider}
 
