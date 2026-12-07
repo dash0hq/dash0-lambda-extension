@@ -171,6 +171,20 @@ pub fn is_api_gateway_span_name_enabled() -> bool {
     }
 }
 
+/// When true, a 4xx `statusCode` returned by an HTTP-triggered invocation
+/// marks the handler span as an error, as 5xx always does. Off by default:
+/// the HTTP semantic conventions leave SERVER spans `UNSET` for 4xx, since
+/// the server handled the request as designed.
+pub fn is_http_4xx_as_error_enabled() -> bool {
+    match std::env::var("DASH0_HTTP_4XX_AS_ERROR") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    }
+}
+
 /// Comma-separated allow-list of request header names to capture as
 /// `http.request.header.*` for API Gateway-triggered invocations. Empty by
 /// default: headers may carry PII, auth tokens, or cookies.

@@ -213,6 +213,8 @@ mod tests {
                 entry.root_span_id = Some("bb".repeat(8));
                 entry.span_id = Some("cc".repeat(8));
                 entry.return_value = Some(r#"{"statusCode":500}"#.to_string());
+                entry.event_payload =
+                    Some(r#"{"httpMethod":"GET","path":"/","requestContext":{}}"#.to_string());
             });
             if spans_arrived {
                 crate::state::invocation_data::store_current_invocation_id(&id);
