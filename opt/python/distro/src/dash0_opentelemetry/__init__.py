@@ -7,7 +7,6 @@ from typing import Any, Dict, TypeVar
 
 from dash0_opentelemetry.utils.check_dependencies import check_dependency_conflicts
 
-LOG_FORMAT = "#DASH0# - %(asctime)s - %(levelname)s - %(message)s"
 DEFAULT_TIMEOUT_MS = 1000
 MAX_FLUSH_TIMEOUT_MS = 10000  # 10 seconds
 USING_DEFAULT_TIMEOUT_MESSAGE = f"Using default {DEFAULT_TIMEOUT_MS}ms timeout."
@@ -17,19 +16,18 @@ T = TypeVar("T")
 
 def _setup_logger(logger_name: str = "dash0-opentelemetry") -> logging.Logger:
     """
-    This function returns Dash0's logger. The Dash0 logger prints to stderr.
+    This function returns Dash0's logger. Its records propagate to the root
+    logger, where the Lambda runtime has installed its handler before it imports
+    `otel_wrapper`, so they are written like the function's own logs: with a
+    level, timestamp and request id that the extension parses.
     The Dash0 logger is set to INFO by default. If the environment variable
     `DASH0_DISTRO_DEBUG=true` is set, the severity is set to DEBUG.
     """
     _logger = logging.getLogger(logger_name)
-    _logger.propagate = False
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
     if os.environ.get("DASH0_DISTRO_DEBUG", "").lower() == "true":
         _logger.setLevel(logging.DEBUG)
     else:
         _logger.setLevel(logging.INFO)
-    _logger.addHandler(handler)
 
     # Suppress spurious warnings when the application is not running on ECS
     logging.getLogger("opentelemetry.sdk.extension.aws.resource.ecs").setLevel(
@@ -92,7 +90,7 @@ def init() -> Dict[str, Any]:
     else:
         activation_mode = "import"
 
-    logger.info(
+    logger.debug(
         f"Loading the Dash0 OpenTelemetry distribution (injection mode: %s)",
         activation_mode,
     )
