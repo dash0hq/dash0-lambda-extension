@@ -111,6 +111,8 @@ fn format_platform_logs_dropped_message(
 /// Node.js Lambda logs follow the format:
 ///   <ISO-8601 timestamp>\t<UUID request-id>\t<SEVERITY>\t<message>
 /// e.g.: 2026-03-02T11:53:38.040Z\tf0ae1bc7-ae4b-4317-abf9-3a562e3127ef\tINFO\tresponse.statusCode: 201
+/// During init there is no request yet, and the runtime writes `-` (nodejs24.x and later)
+/// or `undefined` (earlier runtimes) in its place.
 /// Returns (severity, body) when the prefix matches, otherwise None.
 fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     use once_cell::sync::Lazy;
@@ -131,7 +133,7 @@ fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     if !TIMESTAMP_RE.is_match(timestamp) {
         return None;
     }
-    if !REQUEST_ID_RE.is_match(request_id) {
+    if !matches!(request_id, "-" | "undefined") && !REQUEST_ID_RE.is_match(request_id) {
         return None;
     }
     if severity.is_empty() {
@@ -1317,9 +1319,24 @@ mod tests {
             ),
             None
         );
+        // Init phase: no request yet, nodejs24.x writes `-`, earlier runtimes `undefined`
+        assert_eq!(
+            parse_node_lambda_log_message(
+                "2026-11-19T08:12:01.123Z\t-\tERROR\t{\"msg\":\"config missing\"}\n"
+            ),
+            Some(("ERROR", "{\"msg\":\"config missing\"}\n"))
+        );
+        assert_eq!(
+            parse_node_lambda_log_message("2026-11-19T08:12:01.123Z\tundefined\tWARN\tmsg"),
+            Some(("WARN", "msg"))
+        );
         // Invalid request ID format
         assert_eq!(
             parse_node_lambda_log_message("2026-03-02T11:53:38.040Z\tnot-a-uuid\tINFO\tmsg"),
+            None
+        );
+        assert_eq!(
+            parse_node_lambda_log_message("2026-03-02T11:53:38.040Z\t--\tINFO\tmsg"),
             None
         );
         // Uppercase hex in request ID should not match
