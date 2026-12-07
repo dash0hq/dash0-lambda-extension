@@ -60,6 +60,35 @@ def auto_load(_: Any) -> None:
     # to the init() call at the end of this file.
 
 
+class _GlobalMeterProviderFlush:
+    """
+    Passed to AwsLambdaInstrumentor as its meter provider. The instrumentation
+    calls only `force_flush` on it, at the end of each invocation. That stops
+    its "MeterProvider was missing `force_flush`" warning when no provider is
+    registered: the API's default proxy and no-op providers have nothing to
+    flush. A custom provider without `force_flush` still gets the warning.
+
+    The global provider is looked up on each call, not cached, so a provider
+    the function's code registers after the distro loads is still flushed.
+    """
+
+    def force_flush(self, timeout_millis: float = 10_000) -> bool:
+        from opentelemetry import metrics
+        from opentelemetry.metrics import NoOpMeterProvider
+        # shortcut: private API class, the only way to detect "nothing registered"; recheck on upgrades.
+        from opentelemetry.metrics._internal import _ProxyMeterProvider
+
+        provider = metrics.get_meter_provider()
+        if hasattr(provider, "force_flush"):
+            return provider.force_flush(timeout_millis)
+        if not isinstance(provider, (_ProxyMeterProvider, NoOpMeterProvider)):
+            # Same logger and message as the upstream warning this replaces.
+            logging.getLogger("opentelemetry.instrumentation.aws_lambda").warning(
+                "MeterProvider was missing `force_flush` method. This is necessary in case of a Lambda freeze and would exist in the OTel SDK implementation."
+            )
+        return True
+
+
 def init() -> Dict[str, Any]:
     """Initialize the Dash0 OpenTelemetry distribution."""
 
@@ -147,7 +176,7 @@ def init() -> Dict[str, Any]:
 
     trace.set_tracer_provider(tracer_provider)
 
-    AwsLambdaInstrumentor().instrument()
+    AwsLambdaInstrumentor().instrument(meter_provider=_GlobalMeterProviderFlush())
 
     return {"tracer_provider": tracer_provider}
 

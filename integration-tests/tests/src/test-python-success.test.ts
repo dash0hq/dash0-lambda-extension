@@ -61,6 +61,9 @@ const verifySuccessInvocation = async (functionName: string, invocationEnd: bool
     if (!invocationEnd) {
         logsToBeChecked.push({ message: 'REPORT RequestId: ' });
     }
+    // The distro gives the aws_lambda instrumentation a meter provider to flush,
+    // so it must not warn that one is missing.
+    logsToBeChecked.push({ message: 'MeterProvider was missing `force_flush` method', absent: true });
     await checkLogs({
         invocationId,
         functionName,
