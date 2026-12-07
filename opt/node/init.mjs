@@ -44,6 +44,12 @@ try {
         lambdaHandler ? {lambdaHandler} : {}
     );
 
+    // Upstream reads `package.json` next to the handler file to match it against the
+    // supported versions, which for the handler are only `*`. Deployment packages usually
+    // have no `package.json` there, so every cold start logged "Failed extracting version
+    // /var/task". The version is never used, so skip the lookup.
+    awsLambdaInstrumentation._extractPackageVersion = () => undefined;
+
 // Override _onRequire on the instance to fix non-configurable exports before patching.
 // We can't override init() because it's already called during construction (via enable()).
 // _onRequire is called lazily when modules are required, so this override takes effect

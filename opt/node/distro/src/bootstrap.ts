@@ -255,7 +255,12 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
     const meterProvider = new MeterProvider(meterConfig);
     metrics.setGlobalMeterProvider(meterProvider);
 
-    logger.info(
+    /*
+     * Debug, not info: `init.mjs` runs before the Lambda runtime patches `console`, so this line
+     * reaches the logs raw, without a timestamp or level, and would be exported on every cold
+     * start with an unknown severity.
+     */
+    logger.debug(
       `Dash0 OpenTelemetry Distro started`
     );
 
