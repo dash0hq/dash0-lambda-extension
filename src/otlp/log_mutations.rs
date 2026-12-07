@@ -146,6 +146,7 @@ fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
 /// Python Lambda logs (default AWS_LAMBDA_LOG_FORMAT=TEXT) follow the format:
 ///   [LEVEL]\t<ISO-8601 timestamp>\t<request-id>\t<message>
 /// e.g.: [INFO]\t2026-03-02T11:53:38.040Z\tf0ae1bc7-ae4b-4317-abf9-3a562e3127ef\tsomething happened
+/// During init there is no request yet, and the runtime leaves the request id empty.
 /// Returns (severity, body) when the prefix matches, otherwise None.
 fn parse_python_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     use once_cell::sync::Lazy;
@@ -168,7 +169,7 @@ fn parse_python_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     if !TIMESTAMP_RE.is_match(timestamp) {
         return None;
     }
-    if !REQUEST_ID_RE.is_match(request_id) {
+    if !request_id.is_empty() && !REQUEST_ID_RE.is_match(request_id) {
         return None;
     }
     Some((severity, body))
@@ -1406,7 +1407,18 @@ mod tests {
             ),
             None
         );
+        // Init phase: no request yet, the runtime leaves the request id empty
+        assert_eq!(
+            parse_python_lambda_log_message(
+                "[ERROR]\t2026-12-07T11:16:19.631Z\t\tmodule-scope error"
+            ),
+            Some(("ERROR", "module-scope error"))
+        );
         // Invalid request ID format
+        assert_eq!(
+            parse_python_lambda_log_message("[INFO]\t2026-03-02T11:53:38.040Z\t-\tmsg"),
+            None
+        );
         assert_eq!(
             parse_python_lambda_log_message("[INFO]\t2026-03-02T11:53:38.040Z\tnot-a-uuid\tmsg"),
             None
