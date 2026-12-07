@@ -45,6 +45,25 @@ def handler(event, context):
     return {"statusCode": 200}
 """
 
+# Registers a custom provider that cannot be flushed, so its metrics could be
+# lost on a Lambda freeze. The upstream warning must still reach the user.
+HANDLER_WITH_UNFLUSHABLE_METER_PROVIDER = """
+from opentelemetry import metrics
+from opentelemetry.metrics import NoOpMeter, MeterProvider
+
+
+class UnflushableMeterProvider(MeterProvider):
+    def get_meter(self, name, version=None, schema_url=None, attributes=None):
+        return NoOpMeter(name)
+
+
+metrics.set_meter_provider(UnflushableMeterProvider())
+
+
+def handler(event, context):
+    return {"statusCode": 200}
+"""
+
 INVOKE_SCRIPT = """
 import otel_wrapper
 
@@ -134,3 +153,18 @@ def test_invocations_flush_the_meter_provider_registered_by_the_function(tmp_pat
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
     assert METER_PROVIDER_WARNING not in result.stderr, result.stderr
+
+
+def test_invocations_warn_when_the_function_registers_an_unflushable_meter_provider(
+    tmp_path,
+):
+    result, _ = _run_invocations(
+        tmp_path, INVOCATIONS, handler_source=HANDLER_WITH_UNFLUSHABLE_METER_PROVIDER
+    )
+
+    assert "INVOCATIONS_DONE" in result.stdout, result.stderr
+    warnings = result.stderr.count(METER_PROVIDER_WARNING)
+    assert warnings == INVOCATIONS, (
+        f"{warnings} '{METER_PROVIDER_WARNING}' warnings in {INVOCATIONS} "
+        f"invocations. stderr:\n{result.stderr}"
+    )
