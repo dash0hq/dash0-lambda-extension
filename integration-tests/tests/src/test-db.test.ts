@@ -29,9 +29,9 @@ interface DbSpanExpectation {
     spanNames: string[];
     dbSystemName: string;
     /*
-     * Names of the spans whose statement must carry the query parameter values. The DB
-     * lambdas pass the AWS request ID as a query parameter, so the invocation ID has to
-     * show up in the statement of those spans.
+     * Names of the spans that must carry the query parameter values, either in the
+     * statement or in a db.query.parameter.<key> attribute. The DB lambdas pass the AWS
+     * request ID as a query parameter, so the invocation ID has to show up there.
      */
     spanNamesWithParameterValues?: string[];
 }
@@ -55,12 +55,14 @@ const pythonPostgresExpectation: DbSpanExpectation = {
     scopeName: 'opentelemetry.instrumentation.psycopg2',
     spanNames: ['CREATE', 'INSERT', 'fetchone', 'SELECT', 'fetchone'],
     dbSystemName: 'postgresql',
+    spanNamesWithParameterValues: ['INSERT', 'SELECT'],
 };
 
 const pythonMysqlExpectation: DbSpanExpectation = {
     scopeName: 'opentelemetry.instrumentation.pymysql',
     spanNames: ['CREATE', 'INSERT', 'SELECT'],
     dbSystemName: 'mysql',
+    spanNamesWithParameterValues: ['INSERT', 'SELECT'],
 };
 
 const HANDLER_SCOPE_NAMES = [
@@ -245,10 +247,13 @@ const checkDbSpans = async ({
                 if (expectation.spanNamesWithParameterValues?.includes(expectedName)) {
                     const statement = attrs['db.query.text']?.stringValue ?? attrs['db.statement']?.stringValue;
                     expect(statement, `No statement attribute on the "${expectedName}" span`).toBeDefined();
+                    const parameters = Object.entries(attrs)
+                        .filter(([key]) => key.startsWith('db.query.parameter.'))
+                        .map(([, value]: [string, any]) => value?.stringValue);
                     expect(
-                        statement,
-                        `Expected the statement of the "${expectedName}" span to carry the query parameter value, got: ${statement}`,
-                    ).toContain(invocationId);
+                        [statement, ...parameters].some(value => value?.includes(invocationId)),
+                        `Expected the "${expectedName}" span to carry the query parameter value, got statement ${statement} and parameters ${JSON.stringify(parameters)}`,
+                    ).toBe(true);
                 }
             }
 
