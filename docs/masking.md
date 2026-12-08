@@ -755,6 +755,8 @@ These examples come from `cargo test span_attribute_masking_at_export -- --nocap
 | `user.email` | `"alice@example.com"` | `"alice@example.com"` | `"alice@example.com"` | `"****"` |
 | `custom.data` | `"{\"password\":\"visible\"}"` | Unchanged | Unchanged | Unchanged |
 
+To hide database query parameters, which Python records as `db.query.parameter.<index or name>`, use `DASH0_MASK_SPAN_ATTRIBUTES='["^db[.]query[.]parameter[.]"]'`.
+
 With `DASH0_MASK_RULES='["^user[.]email$"]'` and `DASH0_MASK_SPAN_ATTRIBUTES=true`, only `user.email` is masked in this example. An explicit span-attribute list replaces rather than extends those general rules.
 
 This setting does not affect resource attributes, span events, span links, span names, status messages, or log records. HTTP bodies already moved into `dash0_payload` logs are not covered. Keep the existing per-payload rules for masking fields inside headers and bodies.
@@ -940,8 +942,9 @@ These attributes are captured without payload masking. None of the per-payload m
 | Request bodies sent with `requests` or `httpx`, and received by Django | `http.request.body` |
 | Headers sent with `requests` or received by Django, and Flask response headers | `http.request.headers`, `http.response.headers` |
 | Query strings (Flask, FastAPI) | `http.request.query` |
-| Redis, Kafka and RabbitMQ (`pika`) payloads | the library's payload attributes |
-| PostgreSQL query parameters (`psycopg`) | `db.statement.parameters` |
+| Redis replies, Kafka and RabbitMQ (`pika`) payloads | the library's payload attributes |
+| SQL query parameters (`psycopg`, `psycopg2`, `pymysql`) | `db.query.parameter.<index or name>`, such as `db.query.parameter.0` |
+| Redis command arguments | `db.query.parameter.<index>`; `db.query.text` holds the command with `?` placeholders |
 | gRPC request and response messages | `rpc.grpc.*.payload` |
 
 **Java**

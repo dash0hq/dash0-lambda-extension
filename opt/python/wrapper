@@ -10,6 +10,9 @@ write_env_vars
 # or DASH0_DISABLE_TELEMETRY_TRACES is set to a truthy value
 if { [ -z "$DASH0_DISABLE_AUTO_INSTRUMENTATION" ] || [ "${DASH0_DISABLE_AUTO_INSTRUMENTATION,,}" = "false" ]; } \
    && { [ -z "$DASH0_DISABLE_TELEMETRY_TRACES" ] || [ "${DASH0_DISABLE_TELEMETRY_TRACES,,}" = "false" ]; }; then
+  # Emit the stable database semantic conventions (db.query.text, db.system.name, ...)
+  # unless the user chose otherwise.
+  export OTEL_SEMCONV_STABILITY_OPT_IN="${OTEL_SEMCONV_STABILITY_OPT_IN:-database}"
   export LAMBDA_LAYER_PKGS_DIR="/opt/python";
   LAMBDA_LAYER_SITE_PACKAGES="/opt/python/lib/${AWS_EXECUTION_ENV#AWS_Lambda_}/site-packages"
   export PYTHONPATH="$LAMBDA_LAYER_SITE_PACKAGES:$LAMBDA_LAYER_PKGS_DIR:$PYTHONPATH";
