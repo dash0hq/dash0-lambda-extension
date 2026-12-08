@@ -11,6 +11,9 @@ dependencies {
   compileOnly("io.opentelemetry:opentelemetry-sdk-extension-autoconfigure-spi")
   compileOnly("io.opentelemetry.javaagent:opentelemetry-javaagent-extension-api")
   compileOnly("io.opentelemetry.javaagent:opentelemetry-javaagent-tooling")
+  // for the patched upstream FieldBackedImplementationInstaller
+  compileOnly("io.opentelemetry.javaagent:opentelemetry-javaagent-bootstrap")
+  compileOnly("io.opentelemetry.javaagent:opentelemetry-muzzle:${versions.opentelemetryJavaagentAlpha}")
   compileOnly("com.fasterxml.jackson.core:jackson-core:${versions.jackson}")
 
   implementation(project(":utils"))

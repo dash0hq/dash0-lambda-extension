@@ -177,7 +177,41 @@ tasks {
     into "$buildDir/classpath-libs"
   }
 
+  // :custom ships patched copies of these upstream tooling classes. The build fails when the
+  // upstream class changes (re-port the patch, then update the hash) or when the agent jar does
+  // not contain the patched copy.
+  def patchedToolingClasses = [
+    "io/opentelemetry/javaagent/tooling/field/FieldBackedImplementationInstaller":
+      "f019313e44b066e4d51cd81a650e901d2fe236b62b16a4d932b852ae7b821b96",
+  ]
+  def zipEntrySha256 = { File zip, String entry ->
+    new java.util.zip.ZipFile(zip).withCloseable { z ->
+      def e = z.getEntry(entry)
+      e == null ? null : java.security.MessageDigest.getInstance("SHA-256")
+        .digest(z.getInputStream(e).bytes).encodeHex().toString()
+    }
+  }
+
+  task verifyPatchedToolingClasses {
+    dependsOn(shadowJar, ":custom:classes")
+    doLast {
+      def upstreamJar = configurations.upstreamAgent.files.find { it.name.startsWith("opentelemetry-javaagent-") }
+      def agentJar = shadowJar.archiveFile.get().asFile
+      patchedToolingClasses.each { className, expectedUpstreamSha ->
+        def upstreamSha = zipEntrySha256(upstreamJar, "inst/${className}.classdata")
+        if (upstreamSha != expectedUpstreamSha) {
+          throw new GradleException("Upstream ${className} changed (sha256 ${upstreamSha}). Re-port the Dash0 patch in custom/ and update the hash in agent/build.gradle.")
+        }
+        def patched = project(":custom").file("build/classes/java/main/${className}.class")
+        def patchedSha = java.security.MessageDigest.getInstance("SHA-256").digest(patched.bytes).encodeHex().toString()
+        if (zipEntrySha256(agentJar, "inst/${className}.classdata") != patchedSha) {
+          throw new GradleException("The agent jar does not contain the Dash0 patched ${className}.")
+        }
+      }
+    }
+  }
+
   assemble {
-    dependsOn(shadowJar, copyClasspathLibs)
+    dependsOn(shadowJar, copyClasspathLibs, verifyPatchedToolingClasses)
   }
 }
