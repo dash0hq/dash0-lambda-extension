@@ -1563,7 +1563,7 @@ mod tests {
         invocation_entry::remove(invocation_id);
     }
 
-    fn string_attribute(key: &str, value: &str) -> KeyValue {
+    fn string_key_value(key: &str, value: &str) -> KeyValue {
         KeyValue {
             key: key.to_string(),
             value: Some(AnyValue {
@@ -1594,8 +1594,8 @@ mod tests {
         let mut request = make_request_with_scope("checkout", Span::default());
         request.resource_spans[0].resource = Some(Resource {
             attributes: vec![
-                string_attribute(CLOUD_ACCOUNT_ID, "preexisting-account"),
-                string_attribute(CLOUD_RESOURCE_ID, "preexisting-arn"),
+                string_key_value(CLOUD_ACCOUNT_ID, "preexisting-account"),
+                string_key_value(CLOUD_RESOURCE_ID, "preexisting-arn"),
             ],
             ..Default::default()
         });
