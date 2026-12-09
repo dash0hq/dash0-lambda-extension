@@ -36,6 +36,9 @@ export async function handler(event) {
     // The console method sets the level (as CloudWatch shows it); a JSON `level` inside is ignored.
     console.error(JSON.stringify({ level: "info", consoleMethod: "error" }));
 
+    // Gives the extension time to receive the logs and metrics before the invocation ends.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+
     return {
         statusCode: 200,
         body: JSON.stringify({ message: "Success" }),
