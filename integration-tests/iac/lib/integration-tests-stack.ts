@@ -514,6 +514,35 @@ class NodeStack extends cdk.NestedStack {
       });
     }
 
+    /*
+     * An ES module handler that calls `import { request } from 'https'`, as
+     * `aws-jwt-verify` does. On nodejs26.x the layer once traced `import https from 'https'`
+     * but not this form, so the outgoing request had no client span and no `traceparent`.
+     * Shipped unbundled, for the same reason as the stale-handler-prefix functions above.
+     */
+    for (const runtime of runtimes) {
+      const runtimeName = runtime.name.replace(/\./g, '-');
+      new lambda.Function(this, `named-https-import-${runtimeName}`, {
+        functionName: `${props.prefix}named-https-import-${runtimeName}`,
+        runtime,
+        memorySize: 128,
+        handler: 'index.handler',
+        architecture: lambda.Architecture.X86_64,
+        timeout: cdk.Duration.seconds(10),
+        code: lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node-named-https-import')),
+        layers: [props.layer],
+        role: props.role,
+        environment: {
+          AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+          DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+          DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+          DASH0_EXTENSION_LOG_LEVEL: "info",
+        },
+        logGroup: props.logGroup,
+        loggingFormat: lambda.LoggingFormat.TEXT,
+      });
+    }
+
   }
 }
 
