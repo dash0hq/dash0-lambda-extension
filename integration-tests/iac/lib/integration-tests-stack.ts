@@ -58,7 +58,16 @@ function createLambdas(
 ) {
   const latestRuntime = runtimes[runtimes.length - 1];
   for (const runtime of runtimes) {
-    for (const architecture of [lambda.Architecture.X86_64, lambda.Architecture.ARM_64]) {
+    const variants = [
+      { architecture: lambda.Architecture.X86_64, label: lambda.Architecture.X86_64.name, next: false },
+      { architecture: lambda.Architecture.ARM_64, label: lambda.Architecture.ARM_64.name, next: false },
+    ];
+    if (runtime === latestRuntime) {
+      // DASH0_NEXT preview: the latest runtime once more on x86_64, with the flag on.
+      // "next" takes the architecture's place in the name to stay within 64 characters.
+      variants.push({ architecture: lambda.Architecture.X86_64, label: "next", next: true });
+    }
+    for (const { architecture, label, next } of variants) {
       for (const invocationEnd of ["true", "false"]) {
         for (const traced of ["true", "false"]) {
           for (const scenario of ["success", "timeout", "outofmemory", "importerror", "exception"]) {
@@ -80,6 +89,9 @@ function createLambdas(
               DASH0_EXTENSION_LOG_LEVEL: "info",
               DASH0_SEND_ON_INVOCATION_END: invocationEnd,
             };
+            if (next) {
+              environment["DASH0_NEXT"] = "true";
+            }
             if (useSecretManager) {
               environment["DASH0_TOKEN_SECRET_ARN"] = overrides!.dash0TokenSecretArn!;
             } else {
@@ -96,7 +108,7 @@ function createLambdas(
               environment["MASKED_FIELD"] = 'sensitive information';
             }
 
-            const functionName = `${prefix}${runtimeName}-${scenario}-${traced}-invocation-end-${invocationEnd}-${architecture.name}`;
+            const functionName = `${prefix}${runtimeName}-${scenario}-${traced}-invocation-end-${invocationEnd}-${label}`;
             const handler = overrides?.handler ?? `${scenario}.handler`;
             const code = overrides?.code ?? lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node'));
             const memorySize = overrides?.memorySize ?? 128;

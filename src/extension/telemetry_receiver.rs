@@ -28,6 +28,10 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
         body_text
     );
 
+    // DASH0_NEXT: the event loop builds the spans of finished invocations, so
+    // this handler only records which invocations finished.
+    let next = crate::config::is_next();
+    let mut finished_ids: Vec<String> = Vec::new();
     let mut runtime_done = false;
     if let Ok(mut logs) =
         serde_json::from_str::<Vec<crate::state::invocation_data::TelemetryLog>>(&body_text)
@@ -40,7 +44,9 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
                 crate::otlp::flusher::invocation_finished();
                 if let Some(id) = &log.invocation_id {
                     let is_error = error_invocation_ids.iter().any(|(eid, _)| eid == id);
-                    if !is_error {
+                    if next {
+                        finished_ids.push(id.clone());
+                    } else if !is_error {
                         crate::otlp::span_mutations::build_missing_handler_span(id);
                         create_supplementary_spans(id, true);
                     }
@@ -71,6 +77,19 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
             "[{}] Failed to deserialize telemetry logs from body",
             crate::log_prefix()
         );
+    }
+
+    if next {
+        // Only after the batch's logs are stored: finishing lets the event
+        // loop export and freeze the environment.
+        for id in finished_ids {
+            let error_type = error_invocation_ids
+                .iter()
+                .find(|(eid, _)| *eid == id)
+                .map(|(_, error_type)| error_type.clone());
+            invocation_entry::mark_finished(&id, error_type);
+        }
+        return Ok(Response::builder().status(200).body(empty_body()).unwrap());
     }
 
     if !error_invocation_ids.is_empty() {

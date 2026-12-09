@@ -65,6 +65,13 @@ pub struct InvocationEntry {
     /// Span name derived from the same pre-masking extraction, set only when
     /// DASH0_ENABLE_API_GATEWAY_SPAN_NAME is enabled.
     pub http_span_name: Option<String>,
+    /// DASH0_NEXT: the invocation is over (see `mark_finished`).
+    pub finished: bool,
+    /// DASH0_NEXT: the error type Lambda reported when it finished, if any.
+    pub error_type: Option<String>,
+    /// DASH0_NEXT: the spans of the finished invocation were built (see
+    /// `take_finalizable`). Set once, so a repeated signal builds nothing.
+    pub finalized: bool,
 }
 
 impl Default for InvocationEntry {
@@ -97,6 +104,9 @@ impl Default for InvocationEntry {
             spans_received: false,
             http_request_attributes: Vec::new(),
             http_span_name: None,
+            finished: false,
+            error_type: None,
+            finalized: false,
         }
     }
 }
@@ -419,6 +429,56 @@ pub fn get_metrics_data(invocation_id: &str) -> Option<MetricsData> {
         })
 }
 
+/// Wakes waiters in `wait_until_finished` whenever an invocation finishes.
+static FINISHED: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+
+/// DASH0_NEXT: records that the invocation is over, with the error type Lambda
+/// reported, if any. Works before or after INVOKE was handled, and a repeated
+/// call keeps the first error type.
+pub fn mark_finished(invocation_id: &str, error_type: Option<String>) {
+    update(invocation_id, |entry| {
+        if !entry.finished {
+            entry.finished = true;
+            entry.error_type = error_type;
+        }
+    });
+    FINISHED.notify_waiters();
+}
+
+/// DASH0_NEXT: waits until `invocation_id` is finished, or `limit` passes.
+/// Returns whether it finished.
+pub async fn wait_until_finished(invocation_id: &str, limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        // Register before checking, so a mark_finished in between is not missed.
+        let notified = FINISHED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if get(invocation_id).is_some_and(|e| e.finished) {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// DASH0_NEXT: the finished invocations whose spans are not built yet, with
+/// their error types. Marks them finalized, so each is returned once.
+pub fn take_finalizable() -> Vec<(String, Option<String>)> {
+    let mut store = INVOCATION_STORE.lock();
+    let mut ready: Vec<(String, Option<String>)> = store
+        .iter_mut()
+        .filter(|(_, e)| e.finished && !e.finalized)
+        .map(|(id, e)| {
+            e.finalized = true;
+            (id.clone(), e.error_type.clone())
+        })
+        .collect();
+    ready.sort();
+    ready
+}
+
 pub fn remove(invocation_id: &str) -> Option<InvocationEntry> {
     INVOCATION_STORE.lock().remove(invocation_id)
 }
@@ -574,7 +634,8 @@ pub fn delete_done_invocations() {
     store.retain(|id, entry| {
         let should_delete = entry.state == InvocationState::Done
             && entry.traces.is_empty()
-            && entry.logs.is_empty();
+            && entry.logs.is_empty()
+            && !(entry.finished && !entry.finalized);
         if should_delete {
             tracing::trace!(
                 "[{}] Deleting done invocation entry: {}",
