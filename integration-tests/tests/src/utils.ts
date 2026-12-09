@@ -101,13 +101,18 @@ export const invokeFunction = async (
 
     if (!invocationEnd) {
         await delay(4000);
-        await lambdaClient.send(
-            new InvokeCommand({
-                FunctionName: functionName,
-                InvocationType: 'RequestResponse',
-                Payload: Buffer.from(payload),
-            })
-        );
+        // The Telemetry API delivers the first invocation's last events (runtimeDone, report, late logs)
+        // only when the second one thaws the environment, which can be after the second INVOKE flush.
+        // The third INVOKE flush sends them.
+        for (let i = 0; i < 2; i++) {
+            await lambdaClient.send(
+                new InvokeCommand({
+                    FunctionName: functionName,
+                    InvocationType: 'RequestResponse',
+                    Payload: Buffer.from(payload),
+                })
+            );
+        }
     }
 
     expect(response.StatusCode).toBeLessThan(300);
