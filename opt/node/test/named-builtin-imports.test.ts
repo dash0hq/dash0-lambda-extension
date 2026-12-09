@@ -61,6 +61,11 @@ describe('outgoing requests from the bundled init.mjs', () => {
   let bundle: string;
 
   beforeAll(() => {
+    // init.mjs imports the compiled distro, and CI runs `npm test` without `npm run build`.
+    execFileSync(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', 'distro/tsconfig.json', '--skipLibCheck'], {
+      cwd: NODE_DIR,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
     workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'named-builtin-')));
     execFileSync(process.execPath, ['--input-type=module', '-e', BUNDLE_SCRIPT, path.join(workDir, 'dist')], {
       cwd: NODE_DIR,
@@ -70,7 +75,7 @@ describe('outgoing requests from the bundled init.mjs', () => {
     // The bundle loads import-in-the-middle and require-in-the-middle from node_modules, the
     // way it finds them in /opt/node_modules on Lambda.
     fs.symlinkSync(path.join(NODE_DIR, 'node_modules'), path.join(workDir, 'node_modules'));
-  }, 120_000);
+  }, 180_000);
 
   afterAll(() => {
     fs.rmSync(workDir, { recursive: true, force: true });
