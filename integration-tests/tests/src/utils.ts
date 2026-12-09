@@ -589,8 +589,11 @@ export const runAllTests = (scenario: string, runtimes: readonly string[], verif
     const invocationEndValues = [true, false] as const;
     const tracedValues = [true, false] as const;
 
+    const latestRuntime = runtimes[runtimes.length - 1];
     for (const runtime of runtimes) {
-        for (const architecture of architectures) {
+        // The stack deploys the latest runtime once more with DASH0_NEXT=true, named "next" in the architecture slot.
+        const variants: readonly string[] = runtime === latestRuntime ? [...architectures, 'next'] : architectures;
+        for (const architecture of variants) {
             for (const invocationEnd of invocationEndValues) {
                 for (const traced of tracedValues) {
                     const invocationEndLabel = invocationEnd ? 'true' : 'false';

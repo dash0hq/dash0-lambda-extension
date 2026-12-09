@@ -21,6 +21,8 @@ pub struct FakeDash0 {
     /// A CA file that trusts this server, for the extension's `SSL_CERT_FILE`.
     pub cert_file: PathBuf,
     exports: Arc<Mutex<Vec<ReceivedRequest>>>,
+    /// Held for writing by [`FakeDash0::hold_exports`]; answers wait for it.
+    answers: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl FakeDash0 {
@@ -43,13 +45,17 @@ impl FakeDash0 {
 
         let exports: Arc<Mutex<Vec<ReceivedRequest>>> = Arc::default();
         let recorded = exports.clone();
+        let answers: Arc<tokio::sync::RwLock<()>> = Arc::default();
+        let held = answers.clone();
         serve_tls(
             listener,
             tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
             move |req| {
                 let recorded = recorded.clone();
+                let held = held.clone();
                 async move {
                     recorded.lock().unwrap().push(req);
+                    let _answer = held.read().await;
                     response(200, "")
                 }
             },
@@ -59,6 +65,27 @@ impl FakeDash0 {
             endpoint: format!("https://localhost:{port}"),
             cert_file,
             exports,
+            answers,
+        }
+    }
+
+    /// Records exports but answers none of them until the returned guard is
+    /// dropped, like a slow backend. Keep it shorter than the extension's
+    /// request timeout (`DASH0_REQUEST_TIMEOUT`, 2 s by default).
+    pub async fn hold_exports(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.answers.clone().write_owned().await
+    }
+
+    /// Waits until at least `count` export requests arrived.
+    pub async fn wait_for_exports(&self, count: usize) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.exports.lock().unwrap().len() < count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {count} exports, got {}",
+                self.exports.lock().unwrap().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 

@@ -10,6 +10,18 @@ pub fn is_send_on_invocation_end() -> bool {
     }
 }
 
+/// Return true if DASH0_NEXT is set to a truthy value: the preview of the
+/// extension's next behavior. Defaults to false.
+pub fn is_next() -> bool {
+    match std::env::var("DASH0_NEXT") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    }
+}
+
 pub fn is_auto_instrumented_disabled() -> bool {
     if std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err() {
         return true;
