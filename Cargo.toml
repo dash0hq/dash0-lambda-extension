@@ -29,6 +29,7 @@ base64 = "0.22"
 regex = "1.12.2"
 hmac = "0.12"
 flate2 = "1"
+libc = "0.2"
 
 [features]
 default = []

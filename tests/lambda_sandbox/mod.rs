@@ -31,6 +31,7 @@ pub use extension::Extension;
 pub use fake_dash0::FakeDash0;
 pub use fake_lambda::FakeLambda;
 pub use function::FakeFunction;
+pub use http::free_port;
 
 /// Which behavior of the extension a test runs against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -694,3 +694,108 @@ async fn duplicate_error_runtime_done_exports_one_handler_span(mode: Mode) {
     assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
     sandbox.dash0.span_named(FUNCTION_NAME);
 }
+
+/// The body of a log record, if it is a string.
+fn body_text(log: &opentelemetry_proto::tonic::logs::v1::LogRecord) -> Option<String> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    match log.body.as_ref()?.value.as_ref()? {
+        Value::StringValue(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Arrange: a runtime that runs the wrapper's setup_log_tee, as on Lambda,
+    // then writes one framed record and one line each to stdout and stderr.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let sandbox =
+        LambdaSandbox::start_with_env(Mode::Next, &[("_DASH0_LOG_TEE_DIR", &dir_text)]).await;
+    let tl_original = dir.with_extension("tl-original");
+    let script = r#"
+        exec 62>"$TL_ORIGINAL"
+        export _LAMBDA_TELEMETRY_LOG_FD=62
+        source "$SHARED_SH"
+        setup_log_tee
+        read -r go
+        printf '\xa5\x5a\x00\x03\x00\x00\x00\x0b\x00\x06\x0a\x24\x18\x20\x22\x40framed line' >&$_LAMBDA_TELEMETRY_LOG_FD
+        echo "stdout line"
+        echo "stderr line" >&2
+        read -r done
+    "#;
+    let mut runtime = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("_DASH0_LOG_TEE_DIR", &dir_text)
+        .env("TL_ORIGINAL", &tl_original)
+        .env(
+            "SHARED_SH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/opt/shared.sh"),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = runtime.stdin.take().unwrap();
+    let mut original_stdout = runtime.stdout.take().unwrap();
+    let mut original_stderr = runtime.stderr.take().unwrap();
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    let event = sandbox.function.next().await;
+    stdin.write_all(b"go\n").await.unwrap();
+    let mut stdout_line = [0u8; 12];
+    let mut stderr_line = [0u8; 12];
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        original_stdout.read_exact(&mut stdout_line).await.unwrap();
+        original_stderr.read_exact(&mut stderr_line).await.unwrap();
+    })
+    .await
+    .expect("the runtime's output did not reach its original channels");
+    sandbox.function.respond(&event.request_id, "{}").await;
+    // Lambda's own copy of the stdout line, which the tee already captured.
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            function_log(started.plus_ms(1), "stdout line"),
+            runtime_done_success("req-1", started.plus_ms(20), 20.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    stdin.write_all(b"done\n").await.unwrap();
+    let _ = runtime.wait().await;
+
+    // Assert: the original channels got the bytes unchanged.
+    assert_eq!(&stdout_line, b"stdout line\n");
+    assert_eq!(&stderr_line, b"stderr line\n");
+    let frame = std::fs::read(&tl_original).unwrap();
+    assert_eq!(frame.len(), 16 + 11, "one whole frame forwarded");
+    assert!(frame.ends_with(b"framed line"));
+
+    // Assert: each line exported once, attributed to the invocation.
+    let logs = sandbox.dash0.logs();
+    for line in ["framed line", "stdout line", "stderr line"] {
+        let matching: Vec<_> = logs
+            .iter()
+            .filter(|l| body_text(l).as_deref() == Some(line))
+            .collect();
+        assert_eq!(matching.len(), 1, "{line:?} exported once");
+        assert_eq!(
+            attribute(&matching[0].attributes, "faas.invocation_id").as_deref(),
+            Some("req-1"),
+            "{line:?} belongs to req-1"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&tl_original);
+}

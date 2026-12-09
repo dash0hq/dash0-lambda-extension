@@ -155,6 +155,33 @@ assert_eq "appends the user's OTEL_RESOURCE_ATTRIBUTES after the Lambda ones" \
     AWS_LAMBDA_FUNCTION_VERSION=1 AWS_LAMBDA_LOG_STREAM_NAME=stream \
     OTEL_RESOURCE_ATTRIBUTES=cloud.platform=custom)"
 
+# --- setup_log_tee (DASH0_NEXT live log tee) ---------------------------------------------
+
+# tee_stdout_target <ready file content> -- runs setup_log_tee with a fresh FIFO dir and prints
+# where fd 1 points afterwards ("fifo" when redirected to the extension, else "unchanged").
+tee_stdout_target() {
+  local dir
+  dir="$(mktemp -d)"
+  mkfifo "$dir/tl" "$dir/out" "$dir/err"
+  if [[ -n "$1" ]]; then printf '%s' "$1" > "$dir/ready"; fi
+  env -i PATH="$PATH" _DASH0_LOG_TEE_DIR="$dir" bash -c \
+    'source "$1" && setup_log_tee && if [[ "$(readlink /proc/$$/fd/1)" == "$2/out" ]]; then echo fifo >&17; else echo unchanged; fi' \
+    bash "$SHARED_SH" "$dir"
+  rm -rf "$dir"
+}
+
+assert_eq "log tee: leaves stdout alone when the extension did not mark the tee ready" \
+  "unchanged" "$(tee_stdout_target "")"
+
+assert_eq "log tee: leaves stdout alone when the ready extension process is gone" \
+  "unchanged" "$(tee_stdout_target 999999999)"
+
+assert_eq "log tee: points stdout at the extension's FIFO when a live extension is ready" \
+  "fifo" "$(tee_stdout_target $$)"
+
+assert_contains "log tee: runs as part of setup_otel_env" \
+  "setup_log_tee" "$(declare -f setup_otel_env 2>/dev/null || (source "$SHARED_SH" && declare -f setup_otel_env))"
+
 # --- wiring -----------------------------------------------------------------------------
 
 assert_eq "runs as part of setup_otel_env, which every language wrapper calls" \
