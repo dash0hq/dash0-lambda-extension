@@ -1,7 +1,7 @@
 import * as dash0 from "./distro/dist/src/distro.js";
 import {AwsLambdaInstrumentation} from '@opentelemetry/instrumentation-aws-lambda';
 import {registerInstrumentations} from '@opentelemetry/instrumentation';
-import {register} from "module";
+import {createRequire, register, syncBuiltinESMExports} from "module";
 import {resolveLambdaHandler} from "./lambdaHandlerResolution.mjs";
 
 try {
@@ -74,6 +74,20 @@ try {
         // Node.js 26 deprecates module.register() (DEP0205). Use the synchronous
         // module.registerHooks() loader there; older runtimes keep the async loader.
         (await import('import-in-the-middle/register-hooks.mjs')).register();
+
+        // The bundle imports `node:http` and `node:https` statically, so Node has built their
+        // ES module namespaces before any instrumentation is registered. The http
+        // instrumentation patches `request` and `get` on the CommonJS `module.exports` the
+        // first time something `require`s the module, and the namespaces keep the original
+        // functions until `syncBuiltinESMExports()` runs. An ES module that writes
+        // `import https from "https"` gets `module.exports` and is traced; one that writes
+        // `import { request } from "https"` (aws-jwt-verify, for one) gets the stale binding
+        // and its requests produce no span. Patch now and copy the result into the namespaces,
+        // before the handler loads. The async loader used before Node 26 does not need this.
+        const nodeRequire = createRequire(import.meta.url);
+        nodeRequire('http');
+        nodeRequire('https');
+        syncBuiltinESMExports();
     } else {
         register('import-in-the-middle/hook.mjs', import.meta.url);
     }
