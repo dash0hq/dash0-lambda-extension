@@ -80,14 +80,23 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
     }
 
     if next {
+        // Lambda may reset the environment right after this batch is answered
+        // (an import error, a timeout, running out of memory), so errors are
+        // exported here, before the answer, as in the default mode. A repeated
+        // runtimeDone of an invocation already marked finished exports nothing.
+        let errors: Vec<(String, String)> = error_invocation_ids
+            .iter()
+            .filter(|(id, _)| !invocation_entry::is_finished(id))
+            .cloned()
+            .collect();
+        if !errors.is_empty() {
+            crate::otlp::exporter::flush_runtime_errors(&errors).await;
+        }
         // Only after the batch's logs are stored: finishing lets the event
         // loop export and freeze the environment.
         for id in finished_ids {
-            let error_type = error_invocation_ids
-                .iter()
-                .find(|(eid, _)| *eid == id)
-                .map(|(_, error_type)| error_type.clone());
-            invocation_entry::mark_finished(&id, error_type);
+            let exported = error_invocation_ids.iter().any(|(eid, _)| *eid == id);
+            invocation_entry::mark_finished(&id, exported);
         }
         return Ok(Response::builder().status(200).body(empty_body()).unwrap());
     }
