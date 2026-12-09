@@ -100,28 +100,20 @@ async fn flush_if_needed(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     if crate::config::is_next() {
-        finalize_finished_invocations().await;
+        finalize_finished_invocations();
     }
     crate::otlp::exporter::flush(invocation_id).await;
     crate::state::invocation_entry::delete_done_invocations();
 }
 
-/// DASH0_NEXT: builds the spans of every invocation that finished since the
-/// last call, once each. Runs only in the event loop, after INVOKE was
-/// handled, so the trace context from INVOKE is always known.
-async fn finalize_finished_invocations() {
-    let mut errors = Vec::new();
-    for (id, error_type) in crate::state::invocation_entry::take_finalizable() {
-        match error_type {
-            Some(error_type) => errors.push((id, error_type)),
-            None => {
-                crate::otlp::span_mutations::build_missing_handler_span(&id);
-                crate::otlp::span_creation::create_supplementary_spans(&id, true);
-            }
-        }
-    }
-    if !errors.is_empty() {
-        crate::otlp::exporter::flush_runtime_errors(&errors).await;
+/// DASH0_NEXT: builds the spans of every successful invocation that finished
+/// since the last call, once each. Runs only in the event loop, after INVOKE
+/// was handled, so the trace context from INVOKE is always known. The
+/// Telemetry receiver exports error invocations itself.
+fn finalize_finished_invocations() {
+    for id in crate::state::invocation_entry::take_finalizable() {
+        crate::otlp::span_mutations::build_missing_handler_span(&id);
+        crate::otlp::span_creation::create_supplementary_spans(&id, true);
     }
 }
 
@@ -137,7 +129,7 @@ async fn wait_for_invocation_finished(invocation_id: &str) {
         );
         return;
     }
-    finalize_finished_invocations().await;
+    finalize_finished_invocations();
     crate::otlp::exporter::flush(None).await;
     crate::state::invocation_entry::delete_done_invocations();
 }

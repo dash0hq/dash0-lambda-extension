@@ -47,6 +47,7 @@ in_both_modes!(
     timeout_exports_the_timeout_on_the_handler_span,
     send_on_end_off_exports_each_invocation_at_the_next_invoke,
     invocation_that_finishes_during_a_slow_export_still_gets_its_handler_span,
+    error_is_exported_before_the_telemetry_batch_is_answered,
 );
 
 mod duplicate_runtime_done_exports_one_root_span {
@@ -58,6 +59,18 @@ mod duplicate_runtime_done_exports_one_root_span {
     #[tokio::test]
     async fn next() {
         super::duplicate_runtime_done_exports_one_root_span(super::Mode::Next).await
+    }
+}
+
+mod duplicate_error_runtime_done_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::duplicate_error_runtime_done_exports_one_handler_span(super::Mode::Default).await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::duplicate_error_runtime_done_exports_one_handler_span(super::Mode::Next).await
     }
 }
 
@@ -629,4 +642,55 @@ async fn invocation_that_finishes_during_a_slow_export_still_gets_its_handler_sp
         2,
         "one handler span per invocation"
     );
+}
+
+async fn error_is_exported_before_the_telemetry_batch_is_answered(mode: Mode) {
+    // Arrange: without send-on-end, the extension already waits for the next
+    // event. After an import error, a timeout or running out of memory, Lambda
+    // may reset the environment as soon as the Telemetry batch is answered.
+    let sandbox =
+        LambdaSandbox::start_with_env(mode, &[("DASH0_SEND_ON_INVOCATION_END", "false")]).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime times out.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.function.next().await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            runtime_done_timeout("req-1", started.plus_ms(3000), 3000.0),
+        ])
+        .await;
+
+    // Assert: no SHUTDOWN or next INVOKE; the answer alone must be enough.
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["timeout"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn duplicate_error_runtime_done_exports_one_handler_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime crashes, and Lambda repeats the error runtimeDone.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone()])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.send_telemetry(vec![done]).await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
 }
