@@ -69,6 +69,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "matchit",
  "once_cell",
  "opentelemetry-proto",

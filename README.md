@@ -100,7 +100,13 @@ The extension layers are published to the following AWS regions:
 
 * `DASH0_DISABLE_TELEMETRY_TRACES` - When set to `true`, disables both auto-instrumentation and any synthetic spans created by the extension (including error-path synthetic traces). Stronger than `DASH0_DISABLE_AUTO_INSTRUMENTATION`, which only disables auto-instrumentation while still emitting synthetic spans. Default: `false`.
 
-* `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans. The exported telemetry stays the same. Default: `false`.
+* `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it:
+  * tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans;
+  * captures function logs live through the wrapper (the log tee) instead of from the Lambda Telemetry API. The wrapper sends the runtime's stdout, stderr and log channel through the extension, which forwards every byte unchanged, so CloudWatch still receives all logs. Logs reach the extension within about a millisecond and are attributed to the invocation the runtime is handling. Functions without the wrapper keep using the Telemetry API.
+
+  Default: `false`.
+
+* `DASH0_DISABLE_LOG_TEE` - When set to `true` together with `DASH0_NEXT`, turns off the log tee and collects function logs from the Telemetry API as without `DASH0_NEXT`. Default: `false`.
 
 * `DASH0_DATASET` - When set, the extension adds a `Dash0-Dataset` header to all OTLP export requests, routing telemetry to the specified dataset in the Dash0 backend.
 

@@ -69,6 +69,10 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
                 // Buffer full: keep only the few platform records.
                 logs.retain(|log| log.r#type.starts_with("platform."));
             }
+            if crate::extension::log_tee::is_active() {
+                // The tee already stored the runtime's output, sooner.
+                logs.retain(|log| log.r#type != "function");
+            }
             crate::state::invocation_entry::store_telemetry_logs(logs);
             crate::otlp::flusher::stored();
         }

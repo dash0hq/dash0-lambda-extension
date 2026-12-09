@@ -33,6 +33,28 @@ setup_otel_env() {
   fi
 
   map_masking_env
+  setup_log_tee
+}
+
+# DASH0_NEXT log tee: send the runtime's log channels through the extension, which forwards
+# every byte to the originals and keeps a copy. Runs only when the extension created the FIFOs
+# and its process is alive (the ready file holds its PID); otherwise the runtime keeps its
+# channels untouched. The originals move to fds 17-19, where the extension opens them through
+# /proc/<pid>/fd; the runtime inherits them across exec.
+setup_log_tee() {
+  local dir="${_DASH0_LOG_TEE_DIR:-/tmp/dash0-log-tee}" pid
+  pid="$(cat "$dir/ready" 2>/dev/null)" || return 0
+  [[ -n "$pid" && -d "/proc/$pid" && -p "$dir/tl" && -p "$dir/out" && -p "$dir/err" ]] || return 0
+  exec 17>&1 18>&2
+  if [[ "${_LAMBDA_TELEMETRY_LOG_FD-}" =~ ^[0-9]+$ ]]; then
+    eval "exec 19>&${_LAMBDA_TELEMETRY_LOG_FD} ${_LAMBDA_TELEMETRY_LOG_FD}>&-"
+    exec 20<>"$dir/tl"
+    export _LAMBDA_TELEMETRY_LOG_FD=20
+  fi
+  # Read-write opens never block, even if the extension stops reading.
+  exec 1<>"$dir/out" 2<>"$dir/err"
+  # The wrapper execs the runtime, so this PID stays the runtime's.
+  echo $$ > "$dir/runtime.pid.tmp" && mv "$dir/runtime.pid.tmp" "$dir/runtime.pid"
 }
 
 # Default secret-masking patterns. Must match DEFAULT_MASKING_PATTERNS in src/otlp/masking.rs.
