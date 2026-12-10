@@ -207,8 +207,12 @@ pub async fn invocation_response_proxy(
     let (parts, body) = req.into_parts();
     let body_bytes = body.collect().await?.to_bytes();
 
+    // Forward first: masking only feeds telemetry, and Lambda gets the
+    // unmasked bytes either way. The runtime waits for this handler's reply
+    // before it asks for the next event, so the result is still stored before
+    // the invocation ends.
+    let res = forward_to_runtime_api(parts, body_bytes.clone()).await;
     let return_payload = process_payload(&String::from_utf8_lossy(&body_bytes));
-    let res = forward_to_runtime_api(parts, body_bytes).await;
     if let Some(id) = invocation_id {
         if let Some(log) = build_payload_log(
             &return_payload,
@@ -246,7 +250,7 @@ pub async fn invocation_response_proxy(
 /// Forward a request whose body has already been buffered to bytes to the
 /// sandbox runtime API. Shared by `passthru_proxy` (which collects the
 /// `Incoming` body itself) and `invocation_response_proxy` (which needs the
-/// body buffered for masking before forwarding).
+/// body buffered to mask it after forwarding).
 async fn forward_to_runtime_api(
     parts: hyper::http::request::Parts,
     body_bytes: Bytes,
