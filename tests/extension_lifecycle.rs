@@ -1025,6 +1025,11 @@ async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
     let frame = std::fs::read(&tl_original).unwrap();
     assert_eq!(frame.len(), 16 + 11, "one whole frame forwarded");
     assert!(frame.ends_with(b"framed line"));
+    // ...moved inside the kernel, not read and written by the extension.
+    assert!(sandbox
+        .extension
+        .log_lines_containing("unsupported, reading and writing instead")
+        .is_empty());
 
     // Assert: each line exported once, attributed to the invocation.
     let logs = sandbox.dash0.logs();
@@ -1097,6 +1102,10 @@ async fn with_the_log_tee_a_warm_invocation_ends_when_the_runtime_asks_for_its_n
     write_lines(&mut stdin, &written, "cold", 1).await;
     let mut cold_line = [0u8; 12];
     original_stdout.read_exact(&mut cold_line).await.unwrap();
+    // Lambda keeps reading the function's stdout; so does this test.
+    tokio::spawn(
+        async move { tokio::io::copy(&mut original_stdout, &mut tokio::io::sink()).await },
+    );
     sandbox.function.respond(&event.request_id, "{}").await;
     sandbox
         .lambda
