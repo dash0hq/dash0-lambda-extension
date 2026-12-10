@@ -105,6 +105,8 @@ The extension layers are published to the following AWS regions:
   * captures function logs live through the wrapper (the log tee) instead of from the Lambda Telemetry API. The wrapper sends the runtime's stdout, stderr and log channel through the extension, which forwards every byte unchanged, so CloudWatch still receives all logs. Logs reach the extension within about a millisecond and are attributed to the invocation the runtime is handling. Functions without the wrapper keep using the Telemetry API.
   * with the log tee, ends a successful warm invocation as soon as the runtime asks for its next event, instead of waiting for the Telemetry API's `platform.runtimeDone`. This cuts the time the extension adds after the handler returns by about 50 ms. The first invocation of an execution environment and failed invocations still wait for the Telemetry API.
 
+  `DASH0_NEXT` needs at least 256 MB of function memory. Lambda gives a function CPU in proportion to its memory, and at 128 MB the extension parsing logs competes with the handler: a function that logs 100 or more lines per invocation runs 20–35% longer than without `DASH0_NEXT`. Below 256 MB the extension logs a warning at startup and keeps working.
+
   Default: `false`.
 
 * `DASH0_DISABLE_LOG_TEE` - When set to `true` together with `DASH0_NEXT`, turns off the log tee and collects function logs from the Telemetry API as without `DASH0_NEXT`. Default: `false`.

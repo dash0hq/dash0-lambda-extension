@@ -108,11 +108,15 @@ pub fn max_buffer_bytes() -> usize {
     {
         return kb * 1024;
     }
-    let function_mb = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+    let function_mb = function_memory_mb().unwrap_or(1024);
+    (function_mb * 1024 * 1024 / 10).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
+/// The function's configured memory in MB, from Lambda's environment.
+pub fn function_memory_mb() -> Option<usize> {
+    std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1024);
-    (function_mb * 1024 * 1024 / 10).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
 }
 
 pub fn request_retries() -> usize {
