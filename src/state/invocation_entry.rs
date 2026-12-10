@@ -443,6 +443,19 @@ pub fn mark_finished(invocation_id: &str, exported: bool) {
     FINISHED.notify_waiters();
 }
 
+/// DASH0_NEXT: like `mark_finished(id, false)`, but only for an invocation
+/// still in the store. The proxy's end may come after Telemetry already
+/// finished, exported and deleted it; recreating it would export it twice.
+pub fn mark_existing_finished(invocation_id: &str) {
+    if let Some(entry) = INVOCATION_STORE.lock().get_mut(invocation_id) {
+        if !entry.finished {
+            entry.finished = true;
+            entry.finalized = false;
+        }
+    }
+    FINISHED.notify_waiters();
+}
+
 /// DASH0_NEXT: whether the invocation is already marked finished.
 pub fn is_finished(invocation_id: &str) -> bool {
     INVOCATION_STORE

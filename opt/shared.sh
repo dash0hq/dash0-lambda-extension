@@ -39,22 +39,29 @@ setup_otel_env() {
 # DASH0_NEXT log tee: send the runtime's log channels through the extension, which forwards
 # every byte to the originals and keeps a copy. Runs only when the extension created the FIFOs
 # and its process is alive (the ready file holds its PID); otherwise the runtime keeps its
-# channels untouched. The originals move to fds 17-19, where the extension opens them through
-# /proc/<pid>/fd; the runtime inherits them across exec.
+# channels untouched. The originals move to free fds that bash picks, and runtime.pid tells the
+# extension which ones ("<pid> <stdout fd> <stderr fd> [<log fd>]"), so it opens them through
+# /proc/<pid>/fd. Nothing is redirected unless every earlier step worked.
 setup_log_tee() {
-  local dir="${_DASH0_LOG_TEE_DIR:-/tmp/dash0-log-tee}" pid
+  local dir="${_DASH0_LOG_TEE_DIR:-/tmp/dash0-log-tee}" pid out err tl="" tl_fifo
   pid="$(cat "$dir/ready" 2>/dev/null)" || return 0
   [[ -n "$pid" && -d "/proc/$pid" && -p "$dir/tl" && -p "$dir/out" && -p "$dir/err" ]] || return 0
-  exec 17>&1 18>&2
-  if [[ "${_LAMBDA_TELEMETRY_LOG_FD-}" =~ ^[0-9]+$ ]]; then
-    eval "exec 19>&${_LAMBDA_TELEMETRY_LOG_FD} ${_LAMBDA_TELEMETRY_LOG_FD}>&-"
-    exec 20<>"$dir/tl"
-    export _LAMBDA_TELEMETRY_LOG_FD=20
+  exec {out}>&1 {err}>&2 || return 0
+  local log_fd="${_LAMBDA_TELEMETRY_LOG_FD-}"
+  if [[ "$log_fd" =~ ^[0-9]+$ ]] && [[ -e "/proc/$$/fd/$log_fd" ]]; then
+    exec {tl}>&"$log_fd" || { exec {out}>&- {err}>&-; return 0; }
   fi
-  # Read-write opens never block, even if the extension stops reading.
-  exec 1<>"$dir/out" 2<>"$dir/err"
   # The wrapper execs the runtime, so this PID stays the runtime's.
-  echo $$ > "$dir/runtime.pid.tmp" && mv "$dir/runtime.pid.tmp" "$dir/runtime.pid"
+  if ! { echo "$$ $out $err $tl" > "$dir/runtime.pid.tmp" && mv "$dir/runtime.pid.tmp" "$dir/runtime.pid"; } 2>/dev/null; then
+    exec {out}>&- {err}>&-
+    [[ -n "$tl" ]] && exec {tl}>&-
+    return 0
+  fi
+  if [[ -n "$tl" ]]; then
+    # Read-write opens never block, even if the extension stops reading.
+    exec {tl_fifo}<>"$dir/tl" && eval "exec ${log_fd}>&-" && export _LAMBDA_TELEMETRY_LOG_FD="$tl_fifo"
+  fi
+  exec 1<>"$dir/out" 2<>"$dir/err"
 }
 
 # Default secret-masking patterns. Must match DEFAULT_MASKING_PATTERNS in src/otlp/masking.rs.

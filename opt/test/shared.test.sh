@@ -165,7 +165,7 @@ tee_stdout_target() {
   mkfifo "$dir/tl" "$dir/out" "$dir/err"
   if [[ -n "$1" ]]; then printf '%s' "$1" > "$dir/ready"; fi
   env -i PATH="$PATH" _DASH0_LOG_TEE_DIR="$dir" bash -c \
-    'source "$1" && setup_log_tee && if [[ "$(readlink /proc/$$/fd/1)" == "$2/out" ]]; then echo fifo >&17; else echo unchanged; fi' \
+    'source "$1" && setup_log_tee && if [[ "$(readlink /proc/$$/fd/1)" == "$2/out" ]]; then read -r _ o _ < "$2/runtime.pid"; echo fifo >&"$o"; else echo unchanged; fi' \
     bash "$SHARED_SH" "$dir"
   rm -rf "$dir"
 }
@@ -178,6 +178,39 @@ assert_eq "log tee: leaves stdout alone when the ready extension process is gone
 
 assert_eq "log tee: points stdout at the extension's FIFO when a live extension is ready" \
   "fifo" "$(tee_stdout_target $$)"
+
+# tee_log_fd <log fd> -- opens the runtime's log channel on <log fd> (a file), runs setup_log_tee,
+# writes "frame" to the exported _LAMBDA_TELEMETRY_LOG_FD and "orig" to the saved original, and
+# prints the file's content and whether runtime.pid names a saved fd that reaches the file.
+tee_log_fd() {
+  local dir
+  dir="$(mktemp -d)"
+  mkfifo "$dir/tl" "$dir/out" "$dir/err"
+  printf '%s' $$ > "$dir/ready"
+  env -i PATH="$PATH" _DASH0_LOG_TEE_DIR="$dir" _LAMBDA_TELEMETRY_LOG_FD="$1" bash -c '
+    eval "exec $3>\"$2/channel\""
+    source "$1" && setup_log_tee
+    read -r _ o e t < "$2/runtime.pid"
+    [[ "$(readlink /proc/$$/fd/$t)" == "$2/channel" ]] && echo saved >&"$o"
+    [[ "$(readlink /proc/$$/fd/$_LAMBDA_TELEMETRY_LOG_FD)" == "$2/tl" ]] && echo fifo >&"$o"
+    [[ "$(readlink /proc/$$/fd/$o)" != "$(readlink /proc/$$/fd/$t)" ]] && echo distinct >&"$o"
+  ' bash "$SHARED_SH" "$dir" "$1" | tr '\n' ' '
+  rm -rf "$dir"
+}
+
+for fd in 3 17 18 19 20 62; do
+  assert_eq "log tee: saves a log channel on fd $fd and points the runtime at the FIFO" \
+    "saved fifo distinct " "$(tee_log_fd "$fd")"
+done
+
+assert_eq "log tee: leaves the channels alone when runtime.pid cannot be written" \
+  "unchanged" "$(
+    dir="$(mktemp -d)"; mkfifo "$dir/tl" "$dir/out" "$dir/err"; printf '%s' $$ > "$dir/ready"
+    mkdir "$dir/runtime.pid.tmp"   # the write fails
+    env -i PATH="$PATH" _DASH0_LOG_TEE_DIR="$dir" bash -c \
+      'source "$1" && setup_log_tee && if [[ "$(readlink /proc/$$/fd/1)" == "$2/out" ]]; then echo fifo; else echo unchanged; fi' \
+      bash "$SHARED_SH" "$dir"
+    rm -rf "$dir")"
 
 assert_contains "log tee: runs as part of setup_otel_env" \
   "setup_log_tee" "$(declare -f setup_otel_env 2>/dev/null || (source "$SHARED_SH" && declare -f setup_otel_env))"

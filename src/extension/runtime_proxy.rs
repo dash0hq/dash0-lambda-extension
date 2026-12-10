@@ -52,29 +52,31 @@ fn now_ms() -> f64 {
 /// Only with the tee active, since otherwise the function's logs still come
 /// from Telemetry, and not for the first invocation, whose init duration only
 /// Telemetry reports. Errors keep the Telemetry path (`/error` is not recorded).
-fn finish_responded_invocation() {
+///
+/// Awaited before the runtime's `/next` goes to Lambda: until then Lambda
+/// cannot hand out the next invocation, so every line is stored with this
+/// one and the next invocation's start cannot overtake this end. The runtime
+/// is idle in `/next` meanwhile; settling takes well under a millisecond.
+async fn finish_responded_invocation() {
     let Some(id) = RESPONDED.lock().take() else {
         return;
     };
     if !crate::extension::log_tee::is_active() || EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
         return;
     }
-    tokio::spawn(async move {
-        let settled =
-            tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT))
-                .await
-                .unwrap_or(false);
-        if !settled {
-            tracing::warn!(
-                "[{}] Log tee did not settle within {} ms; late lines of {} go with the next export",
-                crate::log_prefix(),
-                SETTLE_LIMIT.as_millis(),
-                id
-            );
-        }
-        crate::otlp::flusher::invocation_finished();
-        invocation_entry::mark_finished(&id, false);
-    });
+    let settled = tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT))
+        .await
+        .unwrap_or(false);
+    if !settled {
+        tracing::warn!(
+            "[{}] Log tee did not settle within {} ms; late lines of {} may be missing from it",
+            crate::log_prefix(),
+            SETTLE_LIMIT.as_millis(),
+            id
+        );
+    }
+    crate::otlp::flusher::invocation_finished();
+    invocation_entry::mark_existing_finished(&id);
 }
 
 fn req_empty() -> ReqBody {
@@ -198,7 +200,7 @@ fn stream_response(res: Response<Incoming>) -> Response<ResBody> {
 pub async fn proxy_invocation_next(
     req: Request<Incoming>,
 ) -> Result<Response<ResBody>, hyper::Error> {
-    finish_responded_invocation();
+    finish_responded_invocation().await;
     'getNext: loop {
         // track either initialization  -or-
         // how long it took to process the event and request next
