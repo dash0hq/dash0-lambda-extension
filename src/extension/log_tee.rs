@@ -100,6 +100,14 @@ pub fn start() {
     if !crate::config::user::is_log_tee_enabled() {
         return;
     }
+    if let Some(mb) = crate::config::user::function_memory_mb().filter(|&mb| mb < MIN_MEMORY_MB) {
+        tracing::warn!(
+            "[{}] DASH0_NEXT needs at least {} MB of function memory; with {} MB, logging adds to the function's duration",
+            crate::log_prefix(),
+            MIN_MEMORY_MB,
+            mb
+        );
+    }
     match open_fifos(&dir) {
         Ok(readers) => {
             for (channel, reader) in readers {
@@ -233,6 +241,10 @@ fn open_originals(dir: &Path) {
 /// CPU, the runtime keeps writing until this fills; 1 MiB is the default
 /// limit for unprivileged processes (`/proc/sys/fs/pipe-max-size`).
 const PIPE_SIZE: i32 = 1024 * 1024;
+/// Below this, Lambda's CPU share is too small for the extension to parse
+/// logs without slowing the function: at 128 MB, 100 lines per invocation
+/// cost a short function 20–35% more time.
+const MIN_MEMORY_MB: usize = 256;
 /// Most bytes moved per call.
 const CHUNK: usize = 256 * 1024;
 static DROPPED_COPY_BYTES: AtomicUsize = AtomicUsize::new(0);
