@@ -41,7 +41,15 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
         for log in &logs {
             if log.r#type == "platform.runtimeDone" {
                 runtime_done = true;
-                crate::otlp::flusher::invocation_finished();
+                // DASH0_NEXT may have finished it already, while the next one runs.
+                let already_finished = next
+                    && log
+                        .invocation_id
+                        .as_deref()
+                        .is_some_and(invocation_entry::is_finished);
+                if !already_finished {
+                    crate::otlp::flusher::invocation_finished();
+                }
                 if let Some(id) = &log.invocation_id {
                     let is_error = error_invocation_ids.iter().any(|(eid, _)| eid == id);
                     if next {

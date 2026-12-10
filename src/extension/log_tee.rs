@@ -20,12 +20,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::state::invocation_data::TelemetryLog;
 
@@ -99,7 +100,7 @@ pub fn start() {
     match open_fifos(&dir) {
         Ok(readers) => {
             for (channel, reader) in readers {
-                std::thread::spawn(move || drain(channel, reader));
+                std::thread::spawn(move || drain(channel, reader, store));
             }
             let watched = dir.clone();
             std::thread::spawn(move || open_originals(&watched));
@@ -195,46 +196,156 @@ fn open_originals(dir: &Path) {
 const COPY_QUEUE: usize = 64;
 static DROPPED_COPY_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+enum Copy {
+    Bytes(Vec<u8>),
+    /// Everything read before this was parsed and stored once it is processed.
+    Barrier(u64),
+}
+
+/// Write end of each drain thread's wake-up pipe; -1 until the thread runs.
+static WAKE: [AtomicI32; 3] = [AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1)];
+/// The latest barrier `settle` asked for.
+static REQUESTED: AtomicU64 = AtomicU64::new(0);
+/// The latest barrier each channel's parser processed.
+static SETTLED: Mutex<[u64; 3]> = parking_lot::const_mutex([0; 3]);
+static SETTLED_CHANGED: Condvar = Condvar::new();
+
+/// Waits until every byte the runtime wrote before this call is parsed and
+/// stored as a function log, or `limit` passes. Returns whether it settled.
+///
+/// The runtime proxy calls this once the runtime asked for its next event:
+/// all of the finished invocation's writes are in the FIFOs by then.
+pub fn settle(limit: Duration) -> bool {
+    let barrier = REQUESTED.fetch_add(1, Ordering::SeqCst) + 1;
+    for wake in &WAKE {
+        let fd = wake.load(Ordering::SeqCst);
+        if fd >= 0 {
+            // SAFETY: fd is the write end of a pipe this module never closes.
+            unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        }
+    }
+    let deadline = Instant::now() + limit;
+    let mut settled = SETTLED.lock();
+    while settled.iter().any(|&s| s < barrier) {
+        if SETTLED_CHANGED
+            .wait_until(&mut settled, deadline)
+            .timed_out()
+        {
+            return settled.iter().all(|&s| s >= barrier);
+        }
+    }
+    true
+}
+
+fn mark_settled(channel: Channel, barrier: u64) {
+    let mut settled = SETTLED.lock();
+    let slot = &mut settled[channel.index()];
+    *slot = (*slot).max(barrier);
+    SETTLED_CHANGED.notify_all();
+}
+
 /// Reads one FIFO until the extension exits. Never stops while it can read.
 ///
 /// This thread only reads and forwards, so the runtime's path to CloudWatch
 /// never waits on parsing, storing or exporting. Copies go to a parser thread
 /// through a bounded queue; when the parser falls behind, copies are dropped
 /// and counted, never the forwarded bytes.
-fn drain(channel: Channel, mut reader: File) {
-    let (copies, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(COPY_QUEUE);
+///
+/// It waits on the FIFO and on a wake-up pipe. A wake-up from `settle` makes
+/// it read the FIFO until it is empty, then queue a barrier behind the copies.
+/// `store` takes the parsed records (`store` below, outside tests).
+fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
+    let (copies, queued) = std::sync::mpsc::sync_channel::<Copy>(COPY_QUEUE);
     std::thread::spawn(move || {
         let mut parser = Parser::default();
-        for bytes in queued {
-            store(parser.push(channel, &bytes));
+        for copy in queued {
+            match copy {
+                Copy::Bytes(bytes) => store(parser.push(channel, &bytes)),
+                Copy::Barrier(barrier) => mark_settled(channel, barrier),
+            }
         }
     });
+    let wake = match wake_pipe() {
+        Ok(wake) => wake,
+        Err(e) => return drain_stopped(channel, e),
+    };
+    WAKE[channel.index()].store(wake[1], Ordering::SeqCst);
+    // SAFETY: the reader's fd stays open for the life of this thread.
+    unsafe {
+        let flags = libc::fcntl(reader.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => continue, // not reached: the extension holds a write end
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                tracing::error!(
-                    "[{}] Log tee stopped reading {}: {}",
-                    crate::log_prefix(),
-                    channel.fifo(),
-                    e
-                );
-                return;
+        let mut fds = [
+            libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake[0],
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: fds is a valid array of two pollfd.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-        };
-        forward(channel, &buf[..n]);
-        if copies.try_send(buf[..n].to_vec()).is_err()
-            && DROPPED_COPY_BYTES.fetch_add(n, Ordering::Relaxed) == 0
-        {
-            tracing::warn!(
-                "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
-                crate::log_prefix()
-            );
+            return drain_stopped(channel, e);
+        }
+        let barrier = (fds[1].revents != 0).then(|| {
+            let mut sink = [0u8; 64];
+            // SAFETY: wake[0] is a non-blocking pipe read end; sink is writable.
+            while unsafe { libc::read(wake[0], sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+            REQUESTED.load(Ordering::SeqCst)
+        });
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break, // not reached: the extension holds a write end
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return drain_stopped(channel, e),
+            };
+            forward(channel, &buf[..n]);
+            if copies.try_send(Copy::Bytes(buf[..n].to_vec())).is_err()
+                && DROPPED_COPY_BYTES.fetch_add(n, Ordering::Relaxed) == 0
+            {
+                tracing::warn!(
+                    "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
+                    crate::log_prefix()
+                );
+            }
+        }
+        if let Some(barrier) = barrier {
+            // Waits only while the parser holds a full queue, which it drains.
+            let _ = copies.send(Copy::Barrier(barrier));
         }
     }
+}
+
+fn wake_pipe() -> std::io::Result<[i32; 2]> {
+    let mut fds = [-1; 2];
+    // SAFETY: fds has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fds)
+}
+
+/// A channel nobody reads can never settle; settle must not wait for it.
+fn drain_stopped(channel: Channel, e: std::io::Error) {
+    tracing::error!(
+        "[{}] Log tee stopped reading {}: {}",
+        crate::log_prefix(),
+        channel.fifo(),
+        e
+    );
+    mark_settled(channel, u64::MAX);
 }
 
 fn forward(channel: Channel, bytes: &[u8]) {
@@ -390,6 +501,42 @@ mod tests {
 
         // Assert
         assert_eq!(texts(&records), vec!["rust stderr 0", "next"]);
+    }
+
+    #[test]
+    fn settle_returns_once_every_line_written_before_it_is_stored() {
+        // Arrange: the tee's readers on fresh FIFOs, with a store that takes
+        // 50 ms per batch, so parsing lags behind the writes.
+        static STORED: Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
+        fn slow_store(records: Vec<TelemetryLog>) {
+            std::thread::sleep(Duration::from_millis(50));
+            STORED.lock().extend(
+                records
+                    .iter()
+                    .map(|r| r.record.as_str().unwrap().to_string()),
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("dash0-settle-{}", std::process::id()));
+        for (channel, reader) in open_fifos(&dir).unwrap() {
+            std::thread::spawn(move || drain(channel, reader, slow_store));
+        }
+        while WAKE.iter().any(|w| w.load(Ordering::SeqCst) < 0) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut stdout = OpenOptions::new()
+            .write(true)
+            .open(dir.join("out"))
+            .unwrap();
+        let lines: String = (0..1000).map(|i| format!("line {i:04}\n")).collect();
+
+        // Act
+        stdout.write_all(lines.as_bytes()).unwrap();
+        let settled = settle(Duration::from_secs(5));
+
+        // Assert
+        assert!(settled);
+        assert_eq!(STORED.lock().len(), 1000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
