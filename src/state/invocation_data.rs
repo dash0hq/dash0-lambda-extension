@@ -70,8 +70,14 @@ pub fn buffered_bytes() -> usize {
 
 static CURRENT_INVOCATION_ID: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
+/// Bumped whenever the current invocation changes, so a hot path can notice
+/// a change without taking the lock.
+pub static CURRENT_INVOCATION_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub fn store_current_invocation_id(invocation_id: &str) {
     *CURRENT_INVOCATION_ID.lock() = Some(invocation_id.to_string());
+    CURRENT_INVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn get_current_invocation_id() -> Option<String> {

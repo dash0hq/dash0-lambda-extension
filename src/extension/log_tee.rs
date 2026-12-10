@@ -20,7 +20,7 @@
 //! sent them; the Telemetry receiver then skips its own `function` records.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -67,14 +67,19 @@ impl Channel {
     }
 }
 
-/// The original channel, once opened, and bytes read before that.
+/// Bytes read before the original channel was open.
 #[derive(Default)]
 struct Target {
-    file: Option<File>,
     pending: Vec<u8>,
 }
 
 static TARGETS: Lazy<[Mutex<Target>; 3]> = Lazy::new(Default::default);
+/// The runtime's original channels. Set once, then read without a lock.
+static ORIGINALS: [std::sync::OnceLock<File>; 3] = [
+    std::sync::OnceLock::new(),
+    std::sync::OnceLock::new(),
+    std::sync::OnceLock::new(),
+];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DROPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -201,7 +206,18 @@ fn open_originals(dir: &Path) {
                 if let Err(e) = file.write_all(&pending) {
                     forward_failed(channel, e);
                 }
-                target.file = Some(file);
+                // splice gives every write its own slot of the original
+                // pipe, and a default pipe has 16: without room, a lagging
+                // reader blocks the function after 16 lines. Fails harmlessly
+                // when the original is not a pipe.
+                // SAFETY: fcntl on an fd this File owns.
+                unsafe {
+                    let fd = file.as_raw_fd();
+                    if libc::fcntl(fd, libc::F_GETPIPE_SZ) < PIPE_SIZE {
+                        libc::fcntl(fd, libc::F_SETPIPE_SZ, PIPE_SIZE);
+                    }
+                }
+                let _ = ORIGINALS[channel.index()].set(file);
             }
             Err(e) => tracing::error!(
                 "[{}] Log tee cannot open the runtime's original {}: {}",
@@ -213,16 +229,13 @@ fn open_originals(dir: &Path) {
     }
 }
 
-/// Copies queued per channel for the parser: up to 64 reads of at most 64 KiB.
-const COPY_QUEUE: usize = 64;
+/// Size asked for the FIFOs and the copy pipes. While the tee is off the
+/// CPU, the runtime keeps writing until this fills; 1 MiB is the default
+/// limit for unprivileged processes (`/proc/sys/fs/pipe-max-size`).
+const PIPE_SIZE: i32 = 1024 * 1024;
+/// Most bytes moved per call.
+const CHUNK: usize = 256 * 1024;
 static DROPPED_COPY_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-enum Copy {
-    /// Bytes read, with the invocation that was running when they were read.
-    Bytes(Vec<u8>, Option<String>),
-    /// Everything read before this was parsed and stored once it is processed.
-    Barrier(u64),
-}
 
 /// Write end of each drain thread's wake-up pipe; -1 until the thread runs.
 static WAKE: [AtomicI32; 3] = [AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1)];
@@ -231,6 +244,36 @@ static REQUESTED: AtomicU64 = AtomicU64::new(0);
 /// The latest barrier each channel's parser processed.
 static SETTLED: Mutex<[u64; 3]> = parking_lot::const_mutex([0; 3]);
 static SETTLED_CHANGED: Condvar = Condvar::new();
+/// Bytes each channel put into its copy pipe so far.
+static COPIED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Where in each copy stream the current invocation changed: (offset, id).
+type Segments = Mutex<std::collections::VecDeque<(u64, Option<String>)>>;
+static SEGMENTS: [Segments; 3] = [
+    parking_lot::const_mutex(std::collections::VecDeque::new()),
+    parking_lot::const_mutex(std::collections::VecDeque::new()),
+    parking_lot::const_mutex(std::collections::VecDeque::new()),
+];
+
+/// Bytes each parser consumed, and the barrier waiting for it to reach a
+/// copied offset.
+struct Progress {
+    parsed: u64,
+    pending: Option<(u64, u64)>,
+}
+static PROGRESS: [Mutex<Progress>; 3] = [
+    parking_lot::const_mutex(Progress {
+        parsed: 0,
+        pending: None,
+    }),
+    parking_lot::const_mutex(Progress {
+        parsed: 0,
+        pending: None,
+    }),
+    parking_lot::const_mutex(Progress {
+        parsed: 0,
+        pending: None,
+    }),
+];
 
 /// Waits until every byte the runtime wrote before this call is parsed and
 /// stored as a function log, or `limit` passes. Returns whether it settled.
@@ -268,45 +311,52 @@ fn mark_settled(channel: Channel, barrier: u64) {
 
 /// Reads one FIFO until the extension exits. Never stops while it can read.
 ///
-/// This thread only reads and forwards, so the runtime's path to CloudWatch
-/// never waits on parsing, storing or exporting. Copies go to a parser thread
-/// through a bounded queue; when the parser falls behind, copies are dropped
-/// and counted, never the forwarded bytes.
+/// This thread only moves bytes: once the original channel is open, `tee(2)`
+/// puts a copy into the parser's pipe and `splice(2)` moves the bytes to the
+/// original, both inside the kernel. It takes no lock and allocates nothing
+/// on that path. When the parser's pipe is full the copy is dropped and
+/// counted, never the forwarded bytes. Where the kernel refuses `splice`, or
+/// before the original is open, it reads and writes instead.
 ///
 /// It waits on the FIFO and on a wake-up pipe. A wake-up from `settle` makes
-/// it read the FIFO until it is empty, then queue a barrier behind the copies.
+/// it empty the FIFO, then tell the parser which copied offset settles.
 /// `store` takes the parsed records (`store` below, outside tests).
-fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
-    let (copies, queued) = std::sync::mpsc::sync_channel::<Copy>(COPY_QUEUE);
-    std::thread::spawn(move || {
-        let mut parser = Parser::default();
-        for copy in queued {
-            match copy {
-                Copy::Bytes(bytes, invocation_id) => {
-                    store(parser.push(channel, &bytes, invocation_id))
-                }
-                Copy::Barrier(barrier) => mark_settled(channel, barrier),
-            }
-        }
-    });
+fn drain(channel: Channel, reader: File, store: fn(Vec<TelemetryLog>)) {
+    let copy = match copy_pipe() {
+        Ok(copy) => copy,
+        Err(e) => return drain_stopped(channel, e),
+    };
+    std::thread::spawn(move || parse_copies(channel, copy[0], store));
     let wake = match wake_pipe() {
         Ok(wake) => wake,
         Err(e) => return drain_stopped(channel, e),
     };
     WAKE[channel.index()].store(wake[1], Ordering::SeqCst);
+    let fifo = reader.as_raw_fd();
     // SAFETY: the reader's fd stays open for the life of this thread.
-    unsafe {
-        let flags = libc::fcntl(reader.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    // A barrier the parser's full queue could not take yet. Never wait for
-    // the parser here: this thread must keep reading the FIFO.
-    let mut queued_barrier: Option<u64> = None;
+    let size = unsafe {
+        let flags = libc::fcntl(fifo, libc::F_GETFL);
+        libc::fcntl(fifo, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        libc::fcntl(fifo, libc::F_SETPIPE_SZ, PIPE_SIZE)
+    };
+    tracing::info!(
+        "[{}] Log tee {} buffers {} bytes",
+        crate::log_prefix(),
+        channel.fifo(),
+        size
+    );
+    let mut tee = Tee {
+        channel,
+        fifo,
+        copy: copy[1],
+        buf: vec![0u8; CHUNK],
+        zero_copy: true,
+        seq: u64::MAX,
+    };
     loop {
         let mut fds = [
             libc::pollfd {
-                fd: reader.as_raw_fd(),
+                fd: fifo,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -317,8 +367,7 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
             },
         ];
         // SAFETY: fds is a valid array of two pollfd.
-        let timeout = if queued_barrier.is_some() { 1 } else { -1 };
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -332,33 +381,294 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
             REQUESTED.load(Ordering::SeqCst)
         });
         loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break, // not reached: the extension holds a write end
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            match tee.step() {
+                Ok(true) => {}
+                Ok(false) => break,
                 Err(e) => return drain_stopped(channel, e),
-            };
-            forward(channel, &buf[..n]);
-            let invocation_id = crate::state::invocation_data::get_current_invocation_id();
-            if copies
-                .try_send(Copy::Bytes(buf[..n].to_vec(), invocation_id))
-                .is_err()
-                && DROPPED_COPY_BYTES.fetch_add(n, Ordering::Relaxed) == 0
-            {
-                tracing::warn!(
-                    "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
-                    crate::log_prefix()
-                );
             }
         }
         if let Some(barrier) = barrier {
-            queued_barrier = Some(queued_barrier.map_or(barrier, |b| b.max(barrier)));
+            request_settle(channel, barrier);
         }
-        if let Some(barrier) = queued_barrier {
-            match copies.try_send(Copy::Barrier(barrier)) {
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                _ => queued_barrier = None,
+    }
+}
+
+/// The drain thread's state for one FIFO.
+struct Tee {
+    channel: Channel,
+    fifo: i32,
+    /// Non-blocking write end of the parser's copy pipe.
+    copy: i32,
+    buf: Vec<u8>,
+    zero_copy: bool,
+    /// The invocation sequence number the copies were last tagged with.
+    seq: u64,
+}
+
+impl Tee {
+    /// Moves one chunk. Returns false once the FIFO is empty.
+    fn step(&mut self) -> std::io::Result<bool> {
+        self.note_invocation();
+        match ORIGINALS[self.channel.index()].get() {
+            Some(original) if self.zero_copy => self.tee_and_splice(original.as_raw_fd()),
+            _ => self.read_and_copy(),
+        }
+    }
+
+    /// Records where the copies of a new invocation start.
+    fn note_invocation(&mut self) {
+        let seq = crate::state::invocation_data::CURRENT_INVOCATION_SEQ.load(Ordering::SeqCst);
+        if seq != self.seq {
+            self.seq = seq;
+            let id = crate::state::invocation_data::get_current_invocation_id();
+            let at = COPIED[self.channel.index()].load(Ordering::SeqCst);
+            SEGMENTS[self.channel.index()].lock().push_back((at, id));
+        }
+    }
+
+    fn tee_and_splice(&mut self, original: i32) -> std::io::Result<bool> {
+        // tee's EAGAIN means an empty FIFO or a full copy pipe. Only this
+        // thread reads the FIFO, so bytes seen here are still there for tee,
+        // and an EAGAIN below can only mean the copy pipe is full.
+        if fifo_len(self.fifo) == 0 {
+            return Ok(false);
+        }
+        // SAFETY: both fds are pipes this module holds open.
+        let teed = unsafe { libc::tee(self.fifo, self.copy, CHUNK, libc::SPLICE_F_NONBLOCK) };
+        let copied = match teed {
+            0 => return Ok(false),
+            n if n > 0 => {
+                COPIED[self.channel.index()].fetch_add(n as u64, Ordering::SeqCst);
+                n as usize
+            }
+            _ => match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => return Ok(true),
+                // The parser's pipe is full: forward without a copy.
+                Some(libc::EAGAIN) => 0,
+                _ => {
+                    self.fall_back("tee");
+                    return Ok(true);
+                }
+            },
+        };
+        // Forward exactly what was copied, or one chunk without a copy.
+        let limit = if copied == 0 { CHUNK } else { copied };
+        let mut moved = 0;
+        while moved < limit {
+            // SAFETY: fifo is a pipe; original is the runtime's open channel.
+            let n = unsafe {
+                libc::splice(
+                    self.fifo,
+                    std::ptr::null_mut(),
+                    original,
+                    std::ptr::null_mut(),
+                    limit - moved,
+                    libc::SPLICE_F_MOVE,
+                )
+            };
+            if n > 0 {
+                moved += n as usize;
+                continue;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                _ if n == 0 => break,
+                Some(libc::EAGAIN) if copied == 0 => {
+                    if moved == 0 {
+                        wait_writable(original);
+                    }
+                    break;
+                }
+                // The FIFO is non-blocking, which makes splice non-blocking
+                // too: the original is full for now, so wait for room.
+                Some(libc::EAGAIN) => wait_writable(original),
+                _ => {
+                    // The rest is copied already; forward it by hand.
+                    self.fall_back("splice");
+                    self.forward_without_copy(copied.saturating_sub(moved))?;
+                    break;
+                }
+            }
+        }
+        if copied == 0 {
+            dropped_copy(moved);
+        }
+        Ok(true)
+    }
+
+    fn fall_back(&mut self, call: &str) {
+        let e = std::io::Error::last_os_error();
+        self.zero_copy = false;
+        tracing::info!(
+            "[{}] Log tee {}: {} unsupported, reading and writing instead: {}",
+            crate::log_prefix(),
+            self.channel.fifo(),
+            call,
+            e
+        );
+    }
+
+    /// Forwards exactly `len` bytes whose copy was already made.
+    fn forward_without_copy(&mut self, mut len: usize) -> std::io::Result<()> {
+        while len > 0 {
+            let n = self.read(len)?;
+            if n == 0 {
+                break;
+            }
+            forward(self.channel, &self.buf[..n]);
+            len -= n;
+        }
+        Ok(())
+    }
+
+    /// Reads a chunk, forwards it and copies it. Returns false once the FIFO
+    /// is empty.
+    fn read_and_copy(&mut self) -> std::io::Result<bool> {
+        let n = self.read(CHUNK)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        forward(self.channel, &self.buf[..n]);
+        let mut written = 0;
+        while written < n {
+            // SAFETY: copy is a non-blocking pipe write end; the range is in buf.
+            let w = unsafe {
+                libc::write(self.copy, self.buf[written..n].as_ptr().cast(), n - written)
+            };
+            if w > 0 {
+                written += w as usize;
+            } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        COPIED[self.channel.index()].fetch_add(written as u64, Ordering::SeqCst);
+        dropped_copy(n - written);
+        Ok(true)
+    }
+
+    /// Reads at most `limit` bytes into buf; 0 when the FIFO is empty.
+    fn read(&mut self, limit: usize) -> std::io::Result<usize> {
+        let len = self.buf.len().min(limit);
+        loop {
+            // SAFETY: fifo is open; buf has room for len bytes.
+            let n = unsafe { libc::read(self.fifo, self.buf.as_mut_ptr().cast(), len) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::WouldBlock => return Ok(0),
+                std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(e),
+            }
+        }
+    }
+}
+
+fn wait_writable(fd: i32) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: pfd is one valid pollfd. EINTR just retries the splice.
+    unsafe { libc::poll(&mut pfd, 1, -1) };
+}
+
+fn fifo_len(fd: i32) -> libc::c_int {
+    let mut len: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int.
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut len) };
+    len
+}
+
+fn dropped_copy(bytes: usize) {
+    if bytes > 0 && DROPPED_COPY_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
+            crate::log_prefix()
+        );
+    }
+}
+
+/// The FIFO is empty: the barrier settles once the parser consumed every
+/// byte copied so far.
+fn request_settle(channel: Channel, barrier: u64) {
+    let target = COPIED[channel.index()].load(Ordering::SeqCst);
+    let mut progress = PROGRESS[channel.index()].lock();
+    if progress.parsed >= target {
+        mark_settled(channel, barrier);
+    } else {
+        let earlier = progress.pending.map_or(0, |(b, _)| b);
+        progress.pending = Some((barrier.max(earlier), target));
+    }
+}
+
+/// The parser's pipe: blocking read end, non-blocking write end.
+fn copy_pipe() -> std::io::Result<[i32; 2]> {
+    let mut fds = [-1; 2];
+    // SAFETY: fds has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fds[1] was just created.
+    unsafe {
+        let flags = libc::fcntl(fds[1], libc::F_GETFL);
+        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        libc::fcntl(fds[1], libc::F_SETPIPE_SZ, PIPE_SIZE);
+    }
+    Ok(fds)
+}
+
+/// Parses the copies of one channel at a lower priority than the drain
+/// thread and the rest of the extension, so it yields when the CPU is
+/// scarce. Copies it cannot keep up with are dropped by the drain thread.
+fn parse_copies(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) {
+    // SAFETY: setpriority on this thread's own id.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS as _, tid, 10);
+    }
+    let index = channel.index();
+    let mut parser = Parser::default();
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    let mut invocation_id = None;
+    loop {
+        // SAFETY: copies is a blocking pipe read end; buf is writable.
+        let n = unsafe { libc::read(copies, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            let e = std::io::Error::last_os_error();
+            if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return drain_stopped(channel, e);
+        }
+        let n = n as usize;
+        let mut start = 0;
+        while start < n {
+            let mut end = n;
+            {
+                let mut segments = SEGMENTS[index].lock();
+                while let Some(&(at, _)) = segments.front() {
+                    if at <= offset + start as u64 {
+                        invocation_id = segments.pop_front().and_then(|(_, id)| id);
+                    } else {
+                        end = end.min((at - offset) as usize);
+                        break;
+                    }
+                }
+            }
+            store(parser.push(channel, &buf[start..end], invocation_id.clone()));
+            start = end;
+        }
+        offset += n as u64;
+        let mut progress = PROGRESS[index].lock();
+        progress.parsed = offset;
+        if let Some((barrier, target)) = progress.pending {
+            if offset >= target {
+                mark_settled(channel, barrier);
+                progress.pending = None;
             }
         }
     }
@@ -385,13 +695,19 @@ fn drain_stopped(channel: Channel, e: std::io::Error) {
 }
 
 fn forward(channel: Channel, bytes: &[u8]) {
-    let mut guard = TARGETS[channel.index()].lock();
-    let target = &mut *guard;
-    if let Some(file) = target.file.as_mut() {
+    let write = |mut file: &File| {
         if let Err(e) = file.write_all(bytes) {
             forward_failed(channel, e);
         }
-    } else if target.pending.len() + bytes.len() <= MAX_PENDING {
+    };
+    if let Some(file) = ORIGINALS[channel.index()].get() {
+        return write(file);
+    }
+    let mut target = TARGETS[channel.index()].lock();
+    if let Some(file) = ORIGINALS[channel.index()].get() {
+        return write(file);
+    }
+    if target.pending.len() + bytes.len() <= MAX_PENDING {
         target.pending.extend_from_slice(bytes);
     } else if DROPPED_BYTES.fetch_add(bytes.len(), Ordering::Relaxed) == 0 {
         tracing::error!(
