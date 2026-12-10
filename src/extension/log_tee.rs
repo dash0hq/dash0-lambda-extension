@@ -2,8 +2,9 @@
 //!
 //! The extension creates three FIFOs before it registers, so they exist when
 //! Lambda starts the runtime. The wrapper (`setup_log_tee` in `opt/shared.sh`)
-//! moves the runtime's log channels to fds 17-19 and points the runtime at the
-//! FIFOs instead:
+//! moves the runtime's log channels to free fds and points the runtime at the
+//! FIFOs instead, and writes the fds it moved the originals to into
+//! `runtime.pid`:
 //!
 //! | FIFO  | Replaces                    | Content                                  |
 //! |-------|-----------------------------|------------------------------------------|
@@ -36,6 +37,12 @@ const FRAME_HEADER: usize = 16;
 const FRAME_MAGIC: u32 = 0xa55a_0000;
 /// Bytes held per channel while the original is not open yet.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
+/// Longest line kept whole; a longer run without a newline (progress bars,
+/// binary output) is cut into records of this size. CloudWatch itself cuts
+/// lines at 256 KB.
+const MAX_LINE: usize = 256 * 1024;
+/// Larger frame lengths are corrupt; the bytes are kept as text instead.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Channel {
@@ -52,15 +59,6 @@ impl Channel {
             Channel::TelemetryLogFd => "tl",
             Channel::Stdout => "out",
             Channel::Stderr => "err",
-        }
-    }
-
-    /// Where the wrapper moved the original channel in the runtime process.
-    fn original_fd(self) -> u32 {
-        match self {
-            Channel::TelemetryLogFd => 19,
-            Channel::Stdout => 17,
-            Channel::Stderr => 18,
         }
     }
 
@@ -149,16 +147,37 @@ fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Where the wrapper moved the runtime's original channels, from its
+/// `runtime.pid`: "<pid> <stdout fd> <stderr fd> [<log fd>]".
+struct Originals {
+    pid: String,
+    fds: [Option<u32>; 3],
+}
+
+fn parse_originals(text: &str) -> Option<Originals> {
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.to_string();
+    let stdout = parts.next()?.parse().ok()?;
+    let stderr = parts.next()?.parse().ok()?;
+    let log_fd = parts.next().and_then(|v| v.parse().ok());
+    let mut fds = [None; 3];
+    fds[Channel::Stdout.index()] = Some(stdout);
+    fds[Channel::Stderr.index()] = Some(stderr);
+    fds[Channel::TelemetryLogFd.index()] = log_fd;
+    Some(Originals { pid, fds })
+}
+
 /// Waits for the wrapper's PID file, then opens the runtime's original
 /// channels through `/proc/<pid>/fd` and forwards what was held so far.
 fn open_originals(dir: &Path) {
     let pid_file = dir.join("runtime.pid");
     let started = Instant::now();
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-            if !pid.trim().is_empty() {
-                break pid.trim().to_string();
-            }
+    let originals = loop {
+        if let Some(o) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|t| parse_originals(&t))
+        {
+            break o;
         }
         // A function without the wrapper never writes it; stop polling fast.
         let pause = if started.elapsed() < Duration::from_secs(30) {
@@ -170,7 +189,11 @@ fn open_originals(dir: &Path) {
     };
     ACTIVE.store(true, Ordering::Relaxed);
     for channel in Channel::ALL {
-        let path: PathBuf = format!("/proc/{pid}/fd/{}", channel.original_fd()).into();
+        // No log fd on runtimes without one (provided.*): nothing writes that FIFO.
+        let Some(fd) = originals.fds[channel.index()] else {
+            continue;
+        };
+        let path: PathBuf = format!("/proc/{}/fd/{fd}", originals.pid).into();
         match OpenOptions::new().write(true).open(&path) {
             Ok(mut file) => {
                 let mut target = TARGETS[channel.index()].lock();
@@ -180,8 +203,6 @@ fn open_originals(dir: &Path) {
                 }
                 target.file = Some(file);
             }
-            // The tee channel is missing on runtimes without a log FD (provided.*).
-            Err(_) if matches!(channel, Channel::TelemetryLogFd) => {}
             Err(e) => tracing::error!(
                 "[{}] Log tee cannot open the runtime's original {}: {}",
                 crate::log_prefix(),
@@ -197,7 +218,8 @@ const COPY_QUEUE: usize = 64;
 static DROPPED_COPY_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 enum Copy {
-    Bytes(Vec<u8>),
+    /// Bytes read, with the invocation that was running when they were read.
+    Bytes(Vec<u8>, Option<String>),
     /// Everything read before this was parsed and stored once it is processed.
     Barrier(u64),
 }
@@ -260,7 +282,9 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
         let mut parser = Parser::default();
         for copy in queued {
             match copy {
-                Copy::Bytes(bytes) => store(parser.push(channel, &bytes)),
+                Copy::Bytes(bytes, invocation_id) => {
+                    store(parser.push(channel, &bytes, invocation_id))
+                }
                 Copy::Barrier(barrier) => mark_settled(channel, barrier),
             }
         }
@@ -276,6 +300,9 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
         libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
     let mut buf = vec![0u8; 64 * 1024];
+    // A barrier the parser's full queue could not take yet. Never wait for
+    // the parser here: this thread must keep reading the FIFO.
+    let mut queued_barrier: Option<u64> = None;
     loop {
         let mut fds = [
             libc::pollfd {
@@ -290,7 +317,8 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
             },
         ];
         // SAFETY: fds is a valid array of two pollfd.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        let timeout = if queued_barrier.is_some() { 1 } else { -1 };
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -312,7 +340,10 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
                 Err(e) => return drain_stopped(channel, e),
             };
             forward(channel, &buf[..n]);
-            if copies.try_send(Copy::Bytes(buf[..n].to_vec())).is_err()
+            let invocation_id = crate::state::invocation_data::get_current_invocation_id();
+            if copies
+                .try_send(Copy::Bytes(buf[..n].to_vec(), invocation_id))
+                .is_err()
                 && DROPPED_COPY_BYTES.fetch_add(n, Ordering::Relaxed) == 0
             {
                 tracing::warn!(
@@ -322,8 +353,13 @@ fn drain(channel: Channel, mut reader: File, store: fn(Vec<TelemetryLog>)) {
             }
         }
         if let Some(barrier) = barrier {
-            // Waits only while the parser holds a full queue, which it drains.
-            let _ = copies.send(Copy::Barrier(barrier));
+            queued_barrier = Some(queued_barrier.map_or(barrier, |b| b.max(barrier)));
+        }
+        if let Some(barrier) = queued_barrier {
+            match copies.try_send(Copy::Barrier(barrier)) {
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                _ => queued_barrier = None,
+            }
         }
     }
 }
@@ -394,54 +430,75 @@ fn store(records: Vec<TelemetryLog>) {
 
 /// Turns the bytes of one channel into `function` records: frames on the
 /// log FD, lines on stdout and stderr (reads split lines, as on Lambda).
+/// Each push scans only bytes it has not scanned before.
 #[derive(Default)]
 struct Parser {
     partial: Vec<u8>,
+    /// Bytes of `partial` already searched for a newline.
+    scanned: usize,
 }
 
 impl Parser {
-    fn push(&mut self, channel: Channel, bytes: &[u8]) -> Vec<TelemetryLog> {
+    fn push(
+        &mut self,
+        channel: Channel,
+        bytes: &[u8],
+        invocation_id: Option<String>,
+    ) -> Vec<TelemetryLog> {
         self.partial.extend_from_slice(bytes);
         let mut records = Vec::new();
+        let mut record = |text: &str, micros| {
+            records.push(function_log(text, micros, invocation_id.clone()));
+        };
+        let mut start = 0;
         match channel {
             Channel::TelemetryLogFd => {
-                while self.partial.len() >= FRAME_HEADER {
-                    let header = &self.partial[..FRAME_HEADER];
+                while self.partial.len() - start >= FRAME_HEADER {
+                    let header = &self.partial[start..start + FRAME_HEADER];
                     let frame_type = u32::from_be_bytes(header[0..4].try_into().unwrap());
                     let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
                     let micros = u64::from_be_bytes(header[8..16].try_into().unwrap());
-                    if frame_type & 0xffff_0000 != FRAME_MAGIC {
+                    if frame_type & 0xffff_0000 != FRAME_MAGIC || len > MAX_FRAME {
                         // Not a frame: keep the bytes as text rather than lose them.
-                        let text = String::from_utf8_lossy(&self.partial).into_owned();
-                        self.partial.clear();
-                        records.push(function_log(&text, None));
+                        for chunk in self.partial[start..].chunks(MAX_LINE) {
+                            record(&String::from_utf8_lossy(chunk), None);
+                        }
+                        start = self.partial.len();
                         break;
                     }
-                    if self.partial.len() < FRAME_HEADER + len {
+                    if self.partial.len() - start < FRAME_HEADER + len {
                         break;
                     }
-                    let body = &self.partial[FRAME_HEADER..FRAME_HEADER + len];
+                    let body = &self.partial[start + FRAME_HEADER..start + FRAME_HEADER + len];
                     let text = String::from_utf8_lossy(body);
-                    records.push(function_log(
-                        text.strip_suffix('\n').unwrap_or(&text),
-                        Some(micros),
-                    ));
-                    self.partial.drain(..FRAME_HEADER + len);
+                    record(text.strip_suffix('\n').unwrap_or(&text), Some(micros));
+                    start += FRAME_HEADER + len;
                 }
             }
             Channel::Stdout | Channel::Stderr => {
-                while let Some(end) = self.partial.iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&self.partial[..end]).into_owned();
-                    self.partial.drain(..=end);
-                    records.push(function_log(line.strip_suffix('\r').unwrap_or(&line), None));
+                let mut from = self.scanned;
+                while let Some(i) = self.partial[from..].iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&self.partial[start..from + i]);
+                    record(line.strip_suffix('\r').unwrap_or(&line), None);
+                    start = from + i + 1;
+                    from = start;
+                }
+                while self.partial.len() - start >= MAX_LINE {
+                    record(
+                        &String::from_utf8_lossy(&self.partial[start..start + MAX_LINE]),
+                        None,
+                    );
+                    start += MAX_LINE;
                 }
             }
         }
+        self.partial.drain(..start);
+        self.scanned = self.partial.len();
         records
     }
 }
 
-fn function_log(text: &str, micros: Option<u64>) -> TelemetryLog {
+fn function_log(text: &str, micros: Option<u64>, invocation_id: Option<String>) -> TelemetryLog {
     let time = micros
         .and_then(|us| chrono::DateTime::from_timestamp_micros(us as i64))
         .unwrap_or_else(chrono::Utc::now);
@@ -449,7 +506,7 @@ fn function_log(text: &str, micros: Option<u64>) -> TelemetryLog {
         time: time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         r#type: "function".to_string(),
         record: serde_json::Value::String(text.to_string()),
-        invocation_id: crate::state::invocation_data::get_current_invocation_id(),
+        invocation_id,
         trace_id: None,
         span_id: None,
         custom_attributes: Vec::new(),
@@ -481,8 +538,8 @@ mod tests {
         let mut parser = Parser::default();
 
         // Act
-        let mut records = parser.push(Channel::TelemetryLogFd, a);
-        records.extend(parser.push(Channel::TelemetryLogFd, b));
+        let mut records = parser.push(Channel::TelemetryLogFd, a, None);
+        records.extend(parser.push(Channel::TelemetryLogFd, b, None));
 
         // Assert
         assert_eq!(texts(&records), vec!["first", "second"]);
@@ -496,8 +553,8 @@ mod tests {
         let mut parser = Parser::default();
 
         // Act
-        let mut records = parser.push(Channel::Stdout, b"rust stderr ");
-        records.extend(parser.push(Channel::Stdout, b"0\nnext\r\nhalf"));
+        let mut records = parser.push(Channel::Stdout, b"rust stderr ", None);
+        records.extend(parser.push(Channel::Stdout, b"0\nnext\r\nhalf", None));
 
         // Assert
         assert_eq!(texts(&records), vec!["rust stderr 0", "next"]);
@@ -540,12 +597,70 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_without_newline_is_cut_into_capped_records_instead_of_held() {
+        // Arrange: 1 MiB of progress-bar output (carriage returns, no newline),
+        // written in 64 KiB reads.
+        let output = b"progress 42%\r".repeat(1024 * 1024 / 13 + 1);
+        let mut parser = Parser::default();
+
+        // Act
+        let records: Vec<_> = output
+            .chunks(64 * 1024)
+            .flat_map(|read| parser.push(Channel::Stdout, read, None))
+            .collect();
+
+        // Assert: four full records; only the remainder waits for more bytes.
+        assert_eq!(records.len(), output.len() / MAX_LINE);
+        assert!(records
+            .iter()
+            .all(|r| r.record.as_str().unwrap().len() == MAX_LINE));
+        assert_eq!(parser.partial.len(), output.len() % MAX_LINE);
+    }
+
+    #[test]
+    fn lines_belong_to_the_invocation_that_was_running_when_they_were_read() {
+        // Arrange: a line split across two reads in different invocations.
+        let mut parser = Parser::default();
+
+        // Act
+        let first = parser.push(Channel::Stdout, b"a\nb", Some("req-1".into()));
+        let second = parser.push(Channel::Stdout, b"c\n", Some("req-2".into()));
+
+        // Assert: a line goes to the invocation whose read completed it.
+        assert_eq!(first[0].invocation_id.as_deref(), Some("req-1"));
+        assert_eq!(texts(&second), vec!["bc"]);
+        assert_eq!(second[0].invocation_id.as_deref(), Some("req-2"));
+    }
+
+    #[test]
+    fn a_frame_with_an_impossible_length_is_kept_as_text_instead_of_awaited() {
+        // Arrange: valid magic, but a 4 GiB length.
+        let mut bytes = 0xa55a_0003u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(b"rest");
+        let mut parser = Parser::default();
+
+        // Act
+        let records = parser.push(Channel::TelemetryLogFd, &bytes, None);
+
+        // Assert
+        assert_eq!(records.len(), 1);
+        assert!(texts(&records)[0].ends_with("rest"));
+        assert!(parser.partial.is_empty());
+    }
+
+    #[test]
     fn bytes_that_are_not_frames_are_kept_as_text() {
         // Arrange
         let mut parser = Parser::default();
 
         // Act
-        let records = parser.push(Channel::TelemetryLogFd, b"plain text written to the log fd");
+        let records = parser.push(
+            Channel::TelemetryLogFd,
+            b"plain text written to the log fd",
+            None,
+        );
 
         // Assert
         assert_eq!(texts(&records), vec!["plain text written to the log fd"]);
