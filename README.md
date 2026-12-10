@@ -103,6 +103,7 @@ The extension layers are published to the following AWS regions:
 * `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it:
   * tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans;
   * captures function logs live through the wrapper (the log tee) instead of from the Lambda Telemetry API. The wrapper sends the runtime's stdout, stderr and log channel through the extension, which forwards every byte unchanged, so CloudWatch still receives all logs. Logs reach the extension within about a millisecond and are attributed to the invocation the runtime is handling. Functions without the wrapper keep using the Telemetry API.
+  * with the log tee, ends a successful warm invocation as soon as the runtime asks for its next event, instead of waiting for the Telemetry API's `platform.runtimeDone`. This cuts the time the extension adds after the handler returns by about 50 ms. The first invocation of an execution environment and failed invocations still wait for the Telemetry API.
 
   Default: `false`.
 

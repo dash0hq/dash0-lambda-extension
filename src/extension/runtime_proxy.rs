@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -26,6 +27,55 @@ use crate::util::truncate::process_payload;
 
 static HTTP_CLIENT: Lazy<Client<HttpConnector, ReqBody>> =
     Lazy::new(|| Client::builder(TokioExecutor::new()).build_http());
+
+/// DASH0_NEXT: the invocation whose `/response` Lambda accepted, until the
+/// runtime asks for its next event.
+static RESPONDED: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
+/// DASH0_NEXT: events handed to the runtime so far.
+static EVENTS_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+/// How long an invocation's end waits for the tee to store its last lines.
+/// Settling takes well under a millisecond unless the runtime is flooding.
+const SETTLE_LIMIT: Duration = Duration::from_millis(100);
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// DASH0_NEXT: the runtime asks for its next event, so the invocation it
+/// answered last is over: an SDK flushes its spans before the runtime posts
+/// the answer, and the tee holds every line the runtime wrote. This marks it
+/// finished without waiting for Telemetry's `platform.runtimeDone`, which
+/// arrives a buffering window later.
+///
+/// Only with the tee active, since otherwise the function's logs still come
+/// from Telemetry, and not for the first invocation, whose init duration only
+/// Telemetry reports. Errors keep the Telemetry path (`/error` is not recorded).
+fn finish_responded_invocation() {
+    let Some(id) = RESPONDED.lock().take() else {
+        return;
+    };
+    if !crate::extension::log_tee::is_active() || EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
+        return;
+    }
+    tokio::spawn(async move {
+        let settled =
+            tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT))
+                .await
+                .unwrap_or(false);
+        if !settled {
+            tracing::warn!(
+                "[{}] Log tee did not settle within {} ms; late lines of {} go with the next export",
+                crate::log_prefix(),
+                SETTLE_LIMIT.as_millis(),
+                id
+            );
+        }
+        crate::otlp::flusher::invocation_finished();
+        invocation_entry::mark_finished(&id, false);
+    });
+}
 
 fn req_empty() -> ReqBody {
     Full::new(Bytes::new())
@@ -148,6 +198,7 @@ fn stream_response(res: Response<Incoming>) -> Response<ResBody> {
 pub async fn proxy_invocation_next(
     req: Request<Incoming>,
 ) -> Result<Response<ResBody>, hyper::Error> {
+    finish_responded_invocation();
     'getNext: loop {
         // track either initialization  -or-
         // how long it took to process the event and request next
@@ -173,6 +224,16 @@ pub async fn proxy_invocation_next(
         crate::stats::event_start();
 
         store_current_invocation_id(aws_request_id.as_str());
+        if crate::config::is_next() {
+            EVENTS_DELIVERED.fetch_add(1, Ordering::SeqCst);
+            // Telemetry's platform.start may arrive after the invocation ended.
+            let delivered_at = now_ms();
+            invocation_entry::update(&aws_request_id, |entry| {
+                if entry.start_time == 0.0 {
+                    entry.start_time = delivered_at;
+                }
+            });
+        }
         if let Some(trace_id) = response
             .headers()
             .get("lambda-runtime-trace-id")
@@ -203,6 +264,7 @@ pub async fn invocation_response_proxy(
     req: Request<Incoming>,
 ) -> Result<Response<ResBody>, hyper::Error> {
     let start = Instant::now();
+    let answered_at = now_ms();
     let invocation_id = extract_invocation_id_from_path(req.uri().path());
     let (parts, body) = req.into_parts();
     let body_bytes = body.collect().await?.to_bytes();
@@ -214,6 +276,16 @@ pub async fn invocation_response_proxy(
     let res = forward_to_runtime_api(parts, body_bytes.clone()).await;
     let return_payload = process_payload(&String::from_utf8_lossy(&body_bytes));
     if let Some(id) = invocation_id {
+        let accepted = res.as_ref().is_ok_and(|r| r.status().is_success());
+        if crate::config::is_next() && accepted {
+            // Telemetry's platform.runtimeDone may arrive after the export.
+            invocation_entry::update(&id, |entry| {
+                if entry.end_time == 0.0 {
+                    entry.end_time = answered_at;
+                }
+            });
+            *RESPONDED.lock() = Some(id.clone());
+        }
         if let Some(log) = build_payload_log(
             &return_payload,
             "lambda_return_value",
