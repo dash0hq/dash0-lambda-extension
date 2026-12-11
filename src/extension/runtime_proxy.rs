@@ -43,25 +43,26 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
-/// DASH0_NEXT: the runtime asks for its next event, so the invocation it
-/// answered last is over: an SDK flushes its spans before the runtime posts
-/// the answer, and the tee holds every line the runtime wrote. This marks it
-/// finished without waiting for Telemetry's `platform.runtimeDone`, which
-/// arrives a buffering window later.
+/// DASH0_NEXT: the runtime asks for its next event, so it wrote everything
+/// for the invocation it ran last: this waits until the tee stored those
+/// lines, so none is tagged with the next invocation, whether the last one
+/// answered, failed or was the init phase.
 ///
-/// Only with the tee active, since otherwise the function's logs still come
-/// from Telemetry, and not for the first invocation, whose init duration only
-/// Telemetry reports. Errors keep the Telemetry path (`/error` is not recorded).
+/// Then the invocation it answered last is over: an SDK flushes its spans
+/// before the runtime posts the answer. This marks it finished without
+/// waiting for Telemetry's `platform.runtimeDone`, which arrives a buffering
+/// window later. Only with the tee active, since otherwise the function's
+/// logs still come from Telemetry, and not for the first invocation, whose
+/// init duration only Telemetry reports. Errors keep the Telemetry path
+/// (`/error` is not recorded).
 ///
 /// Awaited before the runtime's `/next` goes to Lambda: until then Lambda
 /// cannot hand out the next invocation, so every line is stored with this
 /// one and the next invocation's start cannot overtake this end. The runtime
 /// is idle in `/next` meanwhile; settling takes well under a millisecond.
 async fn finish_responded_invocation() {
-    let Some(id) = RESPONDED.lock().take() else {
-        return;
-    };
-    if !crate::extension::log_tee::is_active() || EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
+    let responded = RESPONDED.lock().take();
+    if !crate::extension::log_tee::is_active() {
         return;
     }
     let settled = tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT))
@@ -72,8 +73,14 @@ async fn finish_responded_invocation() {
             "[{}] Log tee did not settle within {} ms; late lines of {} may be missing from it",
             crate::log_prefix(),
             SETTLE_LIMIT.as_millis(),
-            id
+            responded.as_deref().unwrap_or("the last invocation")
         );
+    }
+    let Some(id) = responded else {
+        return;
+    };
+    if EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
+        return;
     }
     crate::otlp::flusher::invocation_finished();
     invocation_entry::mark_existing_finished(&id);
