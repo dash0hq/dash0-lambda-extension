@@ -47,7 +47,7 @@ async function main(argv: string[]): Promise<void> {
   switch (command) {
     case 'publish': {
       const [distro, layer, zipPath] = args;
-      if (!distro || !layer || !zipPath || values.description === undefined) {
+      if (!distro || !layer || !zipPath || !values.description) {
         throw new LayerError('usage: publish <distro> <layer-name> <zip> --description <text> [--version <N|auto>] [--region <region>]');
       }
       if (!isDistro(distro)) {

@@ -91,4 +91,10 @@ describe('layers.ts', () => {
     assert.equal(status, 1);
     assert.match(stderr, /^error: .*regions\.txt lists no regions/);
   });
+
+  it('refuses an empty --description, which would match any version without one', () => {
+    const { status, stderr } = run('publish', 'node', 'layer', 'missing.zip', '--description', '');
+    assert.equal(status, 1);
+    assert.match(stderr, /^error: usage: publish /);
+  });
 });
