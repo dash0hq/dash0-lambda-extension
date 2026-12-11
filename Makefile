@@ -15,7 +15,10 @@ CARGO_FEATURES :=
 PYTHON_DEPS_IMAGE := dash0-python-deps
 LAYER_VERSION ?= auto
 LAYERS_TOOL := node tools/layers/src/layers.ts
-LAYERS_TOOL_DEPS := tools/layers/node_modules/.package-lock.json $(wildcard tools/layers/src/*.ts) integration-tests/runtimes.ts
+# The layer markers list these last, after their zip. The tool's node_modules is
+# order-only: `npm ci` before running the tool's tests rewrites it, and that must
+# not publish the layers again.
+LAYERS_TOOL_DEPS := tools/layers/package-lock.json $(wildcard tools/layers/src/*.ts) integration-tests/runtimes.ts | tools/layers/node_modules/.package-lock.json
 LAYER_DESCRIPTION := Send traces, metrics, and logs from AWS Lambda to Dash0. Built on OpenTelemetry and AWS Lambda Extensions API.
 
 # Docker/ECR image settings
