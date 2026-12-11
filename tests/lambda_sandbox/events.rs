@@ -123,6 +123,19 @@ pub fn runtime_done_error(request_id: &str, time: LambdaTime, error_type: &str) 
     })
 }
 
+/// `platform.runtimeDone` for an invocation that ran into its timeout.
+pub fn runtime_done_timeout(request_id: &str, time: LambdaTime, duration_ms: f64) -> Value {
+    json!({
+        "time": time.rfc3339(),
+        "type": "platform.runtimeDone",
+        "record": {
+            "requestId": request_id,
+            "status": "timeout",
+            "metrics": { "durationMs": duration_ms, "producedBytes": 0 }
+        }
+    })
+}
+
 /// The numbers Lambda prints in the REPORT line.
 pub struct ReportMetrics {
     pub duration_ms: f64,

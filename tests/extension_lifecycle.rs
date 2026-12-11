@@ -18,10 +18,150 @@ const TRACE_HEADER: &str =
 const TRACE_ID: &str = "675d6f2a3a1b2c3d4e5f60718293a4b5";
 const PARENT_SPAN_ID: &str = "53995c3f42cd8ad8";
 
-#[tokio::test]
-async fn registers_and_subscribes_to_platform_and_function_telemetry() {
+/// Runs each `async fn name(mode: Mode)` twice, as `name::default` (today's
+/// behavior) and `name::next` (`DASH0_NEXT=true`). Both must pass, so the
+/// flag cannot change what these tests check.
+macro_rules! in_both_modes {
+    ($($test:ident),* $(,)?) => {$(
+        mod $test {
+            #[tokio::test]
+            async fn default() {
+                super::$test(super::Mode::Default).await
+            }
+            #[tokio::test]
+            async fn next() {
+                super::$test(super::Mode::Next).await
+            }
+        }
+    )*};
+}
+
+in_both_modes!(
+    registers_and_subscribes_to_platform_and_function_telemetry,
+    successful_invocation_exports_a_root_span_timed_by_lambda,
+    report_values_become_faas_metrics,
+    late_report_is_attributed_to_its_own_invocation,
+    handler_error_is_forwarded_unchanged_to_lambda,
+    crash_without_a_response_exports_the_error_type_lambda_reported,
+    wrapper_without_an_sdk_gets_one_handler_span_per_invocation_and_one_warning,
+    timeout_exports_the_timeout_on_the_handler_span,
+    send_on_end_off_exports_each_invocation_at_the_next_invoke,
+    invocation_that_finishes_during_a_slow_export_still_gets_its_handler_span,
+    error_is_exported_before_the_telemetry_batch_is_answered,
+    send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_ends,
+);
+
+mod error_runtime_done_repeated_in_one_batch_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a batch that repeats an error runtimeDone exports the error twice"]
+    async fn default() {
+        super::error_runtime_done_repeated_in_one_batch_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_in_one_batch_exports_one_handler_span(super::Mode::Next)
+            .await
+    }
+}
+
+mod error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(
+            super::Mode::Next,
+        )
+        .await
+    }
+}
+
+mod error_runtime_done_repeated_after_cleanup_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::error_runtime_done_repeated_after_cleanup_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_after_cleanup_exports_one_handler_span(super::Mode::Next)
+            .await
+    }
+}
+
+mod duplicate_runtime_done_exports_one_root_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated runtimeDone builds the root span again"]
+    async fn default() {
+        super::duplicate_runtime_done_exports_one_root_span(super::Mode::Default).await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::duplicate_runtime_done_exports_one_root_span(super::Mode::Next).await
+    }
+}
+
+mod duplicate_error_runtime_done_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::duplicate_error_runtime_done_exports_one_handler_span(super::Mode::Default).await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::duplicate_error_runtime_done_exports_one_handler_span(super::Mode::Next).await
+    }
+}
+
+mod handler_error_exports_one_handler_span_with_the_error {
+    #[tokio::test]
+    #[ignore = "known bug: without the wrapper, a handler error exports two handler spans; \
+                the second reuses the root span's ID and is its own parent"]
+    async fn default() {
+        super::handler_error_exports_one_handler_span_with_the_error(super::Mode::Default).await
+    }
+    #[tokio::test]
+    #[ignore = "same known bug as in the default mode"]
+    async fn next() {
+        super::handler_error_exports_one_handler_span_with_the_error(super::Mode::Next).await
+    }
+}
+
+mod runtime_done_before_the_extension_sees_invoke_still_completes_the_invocation {
+    #[tokio::test]
+    #[ignore = "known bug: with send-on-end (the default), a runtimeDone that arrives before \
+                the extension handled INVOKE is lost; the extension then waits up to 900 s \
+                and the invocation gets no root span. Fixed by DASH0_NEXT"]
+    async fn default() {
+        super::runtime_done_before_the_extension_sees_invoke_still_completes_the_invocation(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::runtime_done_before_the_extension_sees_invoke_still_completes_the_invocation(
+            super::Mode::Next,
+        )
+        .await
+    }
+}
+
+async fn registers_and_subscribes_to_platform_and_function_telemetry(mode: Mode) {
     // Arrange + Act: starting the sandbox runs the extension's init phase.
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
 
     // Assert
     let registrations = sandbox.lambda.registrations();
@@ -46,10 +186,9 @@ async fn registers_and_subscribes_to_platform_and_function_telemetry() {
     assert_eq!(subscription["buffering"]["timeoutMs"], 50);
 }
 
-#[tokio::test]
-async fn successful_invocation_exports_a_root_span_timed_by_lambda() {
+async fn successful_invocation_exports_a_root_span_timed_by_lambda(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
 
     // Act
@@ -68,7 +207,9 @@ async fn successful_invocation_exports_a_root_span_timed_by_lambda() {
             runtime_done_success("req-1", done, 250.0),
         ])
         .await;
-    sandbox.lambda.shutdown("spindown").await;
+    // Send-on-end (the default): the spans are out before the extension asks
+    // for the next event, after which Lambda may freeze the environment.
+    sandbox.lambda.wait_for_extension_to_finish().await;
 
     // Assert
     let root = sandbox.dash0.span_named(FUNCTION_NAME);
@@ -92,10 +233,9 @@ async fn successful_invocation_exports_a_root_span_timed_by_lambda() {
     assert_eq!(handler.parent_span_id, root.span_id);
 }
 
-#[tokio::test]
-async fn report_values_become_faas_metrics() {
+async fn report_values_become_faas_metrics(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
 
     // Act
@@ -144,12 +284,11 @@ async fn report_values_become_faas_metrics() {
     );
 }
 
-#[tokio::test]
-async fn late_report_is_attributed_to_its_own_invocation() {
+async fn late_report_is_attributed_to_its_own_invocation(mode: Mode) {
     // Arrange: Lambda delivers the REPORT of one invocation during the next
     // one, and does not promise the order of records across batches. The
     // extension must go by each record's requestId, not by what started last.
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
     let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
     let memory = |max_memory_used_mb| ReportMetrics {
@@ -215,10 +354,9 @@ async fn late_report_is_attributed_to_its_own_invocation() {
     assert_eq!(points[1].1, 50.0 * mib);
 }
 
-#[tokio::test]
-async fn handler_error_is_forwarded_unchanged_to_lambda() {
+async fn handler_error_is_forwarded_unchanged_to_lambda(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
     let error_body = r#"{"errorMessage":"boom","errorType":"KeyError"}"#;
 
@@ -246,12 +384,9 @@ async fn handler_error_is_forwarded_unchanged_to_lambda() {
     assert_eq!(forwarded[0].body_text(), error_body);
 }
 
-#[tokio::test]
-#[ignore = "known bug: without the wrapper, a handler error exports two handler spans; \
-            the second reuses the root span's ID and is its own parent"]
-async fn handler_error_exports_one_handler_span_with_the_error() {
+async fn handler_error_exports_one_handler_span_with_the_error(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
 
     // Act
@@ -280,10 +415,9 @@ async fn handler_error_exports_one_handler_span_with_the_error() {
     assert_ne!(handler.span_id, root.span_id);
 }
 
-#[tokio::test]
-async fn crash_without_a_response_exports_the_error_type_lambda_reported() {
+async fn crash_without_a_response_exports_the_error_type_lambda_reported(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
 
     // Act: the runtime takes the event and dies before it answers.
@@ -308,11 +442,11 @@ async fn crash_without_a_response_exports_the_error_type_lambda_reported() {
     assert_eq!(handler.parent_span_id, root.span_id);
 }
 
-#[tokio::test]
-async fn wrapper_without_an_sdk_gets_one_handler_span_per_invocation_and_one_warning() {
+async fn wrapper_without_an_sdk_gets_one_handler_span_per_invocation_and_one_warning(mode: Mode) {
     // Arrange: the wrapper is set, but no OpenTelemetry SDK ever sends spans.
     let sandbox =
-        LambdaSandbox::start_with_env(&[("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper")]).await;
+        LambdaSandbox::start_with_env(mode, &[("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper")])
+            .await;
     let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
     let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
 
@@ -364,13 +498,9 @@ async fn wrapper_without_an_sdk_gets_one_handler_span_per_invocation_and_one_war
     );
 }
 
-#[tokio::test]
-#[ignore = "known bug: with send-on-end (the default), a runtimeDone that arrives before \
-            the extension handled INVOKE is lost; the extension then waits up to 900 s \
-            and the invocation gets no root span"]
-async fn runtime_done_before_the_extension_sees_invoke_still_completes_the_invocation() {
+async fn runtime_done_before_the_extension_sees_invoke_still_completes_the_invocation(mode: Mode) {
     // Arrange
-    let sandbox = LambdaSandbox::start().await;
+    let sandbox = LambdaSandbox::start(mode).await;
     let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
 
     // Act: the function finishes, and Lambda reports it, before the
@@ -393,4 +523,407 @@ async fn runtime_done_before_the_extension_sees_invoke_still_completes_the_invoc
     // Assert
     let root = sandbox.dash0.span_named(FUNCTION_NAME);
     assert_eq!(hex_id(&root.trace_id), TRACE_ID);
+}
+
+async fn timeout_exports_the_timeout_on_the_handler_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime takes the event and never answers.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            runtime_done_timeout("req-1", started.plus_ms(3000), 3000.0),
+        ])
+        .await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let root = sandbox.dash0.span_named(FUNCTION_NAME);
+    let handler = sandbox.dash0.span_named("handler");
+    assert!(is_error(&handler));
+    assert_eq!(exception_types(&handler), vec!["timeout"]);
+    assert_eq!(handler.parent_span_id, root.span_id);
+    assert_same_instant(root.end_time_unix_nano, started.plus_ms(3000));
+}
+
+async fn send_on_end_off_exports_each_invocation_at_the_next_invoke(mode: Mode) {
+    // Arrange: the extension does not wait for runtimeDone, so Lambda can
+    // deliver one invocation's runtimeDone while the next one runs.
+    let sandbox =
+        LambdaSandbox::start_with_env(mode, &[("DASH0_SEND_ON_INVOCATION_END", "false")]).await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+
+    // Act
+    let first_started = LambdaTime::now();
+    sandbox.lambda.invoke(&first);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+
+    let second_started = LambdaTime::now();
+    sandbox.lambda.invoke(&second);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            runtime_done_success("req-1", first_started.plus_ms(20), 20.0),
+            platform_start("req-2", second_started),
+            runtime_done_success("req-2", second_started.plus_ms(30), 30.0),
+        ])
+        .await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert: one root span per invocation, each ending at its own runtimeDone.
+    let mut roots = sandbox.dash0.spans_named(FUNCTION_NAME);
+    roots.sort_by_key(|span| span.start_time_unix_nano);
+    assert_eq!(roots.len(), 2, "one root span per invocation");
+    assert_eq!(
+        attribute(&roots[0].attributes, "faas.invocation_id").as_deref(),
+        Some("req-1")
+    );
+    assert_same_instant(roots[0].end_time_unix_nano, first_started.plus_ms(20));
+    assert_eq!(
+        attribute(&roots[1].attributes, "faas.invocation_id").as_deref(),
+        Some("req-2")
+    );
+    assert_same_instant(roots[1].end_time_unix_nano, second_started.plus_ms(30));
+}
+
+async fn duplicate_runtime_done_exports_one_root_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: Lambda repeats runtimeDone after the extension finished.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    let done = runtime_done_success("req-1", started.plus_ms(15), 15.0);
+    sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone()])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.send_telemetry(vec![done]).await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    sandbox.dash0.span_named(FUNCTION_NAME);
+    sandbox.dash0.span_named("handler");
+}
+
+async fn invocation_that_finishes_during_a_slow_export_still_gets_its_handler_span(mode: Mode) {
+    // Arrange: without send-on-end, the extension exports the previous
+    // invocation when the next one starts. In X-Ray mode the extension builds
+    // no root or overhead span, and without log collection or payload logs it
+    // keeps no logs, so nothing but its finished state keeps an invocation
+    // from cleanup. The
+    // wrapper without an SDK makes the extension build each handler span.
+    let sandbox = LambdaSandbox::start_with_env(
+        mode,
+        &[
+            ("DASH0_SEND_ON_INVOCATION_END", "false"),
+            ("DASH0_DISABLE_TELEMETRY_LOG_COLLECTION", "true"),
+            ("DASH0_CREATE_PAYLOAD_LOG_RECORDS", "false"),
+            ("DASH0_XRAY_TRACES_ENABLED", "true"),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper"),
+        ],
+    )
+    .await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+
+    let first_started = LambdaTime::now();
+    sandbox.lambda.invoke(&first);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            runtime_done_success("req-1", first_started.plus_ms(20), 20.0),
+        ])
+        .await;
+
+    // Act: the second INVOKE exports req-1 to a slow backend, and req-2
+    // finishes, REPORT included, while that export is still in flight.
+    let exports_before = sandbox.dash0.exports().len();
+    let slow_backend = sandbox.dash0.hold_exports().await;
+    let second_started = LambdaTime::now();
+    sandbox.lambda.invoke(&second);
+    sandbox.dash0.wait_for_exports(exports_before + 1).await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![
+            platform_start("req-2", second_started),
+            runtime_done_success("req-2", second_started.plus_ms(30), 30.0),
+            platform_report(
+                "req-2",
+                second_started.plus_ms(31),
+                ReportMetrics {
+                    duration_ms: 30.0,
+                    billed_duration_ms: 31.0,
+                    memory_size_mb: 128,
+                    max_memory_used_mb: 60,
+                },
+            ),
+        ])
+        .await;
+    drop(slow_backend);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert: both invocations get their handler span.
+    assert_eq!(
+        sandbox.dash0.spans_named("handler").len(),
+        2,
+        "one handler span per invocation"
+    );
+}
+
+async fn error_is_exported_before_the_telemetry_batch_is_answered(mode: Mode) {
+    // Arrange: without send-on-end, the extension already waits for the next
+    // event. After an import error, a timeout or running out of memory, Lambda
+    // may reset the environment as soon as the Telemetry batch is answered.
+    let sandbox =
+        LambdaSandbox::start_with_env(mode, &[("DASH0_SEND_ON_INVOCATION_END", "false")]).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime times out.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.function.next().await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            runtime_done_timeout("req-1", started.plus_ms(3000), 3000.0),
+        ])
+        .await;
+
+    // Assert: no SHUTDOWN or next INVOKE; the answer alone must be enough.
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["timeout"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn duplicate_error_runtime_done_exports_one_handler_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime crashes, and Lambda repeats the error runtimeDone.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone()])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.send_telemetry(vec![done]).await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+/// The REPORT values of a short invocation; only their arrival matters here.
+fn short_report(request_id: &str, time: LambdaTime) -> serde_json::Value {
+    platform_report(
+        request_id,
+        time,
+        ReportMetrics {
+            duration_ms: 20.0,
+            billed_duration_ms: 21.0,
+            memory_size_mb: 128,
+            max_memory_used_mb: 60,
+        },
+    )
+}
+
+async fn send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_ends(mode: Mode) {
+    // Arrange: the extension builds the handler span (wrapper, no SDK), and
+    // without send-on-end it exports req-1 only at the next INVOKE.
+    let sandbox = LambdaSandbox::start_with_env(
+        mode,
+        &[
+            ("DASH0_SEND_ON_INVOCATION_END", "false"),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper"),
+        ],
+    )
+    .await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+    let idle = std::time::Duration::from_millis(1000);
+
+    // Act: req-1 takes 20 ms, then the environment sits idle before req-2.
+    let first_started = LambdaTime::now();
+    let first_done = first_started.plus_ms(20);
+    sandbox.lambda.invoke(&first);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            runtime_done_success("req-1", first_done, 20.0),
+            short_report("req-1", first_started.plus_ms(21)),
+        ])
+        .await;
+    tokio::time::sleep(idle).await;
+    sandbox.lambda.invoke(&second);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert: the handler span ends around runtimeDone, not at the next INVOKE.
+    let handler = sandbox
+        .dash0
+        .spans_named("handler")
+        .into_iter()
+        .find(|span| attribute(&span.attributes, "faas.invocation_id").as_deref() == Some("req-1"))
+        .expect("req-1 has a handler span");
+    assert_same_instant(handler.start_time_unix_nano, first_started);
+    let ended_after_done_ms = handler
+        .end_time_unix_nano
+        .saturating_sub(first_done.unix_nanos())
+        / 1_000_000;
+    assert!(
+        ended_after_done_ms < idle.as_millis() as u64 / 2,
+        "the handler span ends {ended_after_done_ms} ms after runtimeDone; \
+         it must not cover the idle time before the next invocation"
+    );
+}
+
+async fn error_runtime_done_repeated_in_one_batch_exports_one_handler_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime crashes, and one batch carries its runtimeDone twice.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone(), done])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(mode: Mode) {
+    // Arrange: the first error batch is exported to a slow backend.
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    let exports_before = sandbox.dash0.exports().len();
+    let slow_backend = sandbox.dash0.hold_exports().await;
+
+    // Act: Lambda repeats the runtimeDone while that export is in flight.
+    let first_batch = sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone()]);
+    let repeated_batch = async {
+        sandbox.dash0.wait_for_exports(exports_before + 1).await;
+        sandbox.lambda.send_telemetry_now(vec![done.clone()]).await;
+        // The repeat must not let the extension finish before the export did.
+        let finished_during_export = sandbox.lambda.extension_has_finished();
+        drop(slow_backend);
+        finished_during_export
+    };
+    let ((), finished_during_export) = tokio::join!(first_batch, repeated_batch);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    assert!(
+        !finished_during_export,
+        "the extension asked for the next event before the error was exported"
+    );
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn error_runtime_done_repeated_after_cleanup_exports_one_handler_span(mode: Mode) {
+    // Arrange: req-1 crashes, and its entry is deleted after its REPORT and
+    // the next invocation.
+    let sandbox = LambdaSandbox::start(mode).await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+    let first_started = LambdaTime::now();
+    sandbox.lambda.invoke(&first);
+    sandbox.function.next().await;
+    let first_done = runtime_done_error("req-1", first_started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            first_done.clone(),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![short_report("req-1", first_started.plus_ms(41))])
+        .await;
+    let second_started = LambdaTime::now();
+    sandbox.lambda.invoke(&second);
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-2", second_started),
+            runtime_done_success("req-2", second_started.plus_ms(20), 20.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![short_report("req-2", second_started.plus_ms(21))])
+        .await;
+
+    // Act: Lambda repeats req-1's runtimeDone.
+    sandbox.lambda.send_telemetry_now(vec![first_done]).await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handlers = sandbox.dash0.spans_named("handler");
+    let errors: Vec<_> = handlers.iter().filter(|span| is_error(span)).collect();
+    assert_eq!(errors.len(), 1, "req-1's error is exported once");
+    assert_eq!(
+        sandbox.dash0.spans_named(FUNCTION_NAME).len(),
+        2,
+        "one root span per invocation"
+    );
 }

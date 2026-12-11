@@ -32,6 +32,15 @@ pub use fake_dash0::FakeDash0;
 pub use fake_lambda::FakeLambda;
 pub use function::FakeFunction;
 
+/// Which behavior of the extension a test runs against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Today's behavior.
+    Default,
+    /// The behavior behind `DASH0_NEXT=true`.
+    Next,
+}
+
 pub struct LambdaSandbox {
     pub lambda: FakeLambda,
     pub function: FakeFunction,
@@ -40,19 +49,21 @@ pub struct LambdaSandbox {
 }
 
 impl LambdaSandbox {
-    /// Starts the extension with the default configuration and waits until
-    /// it registered.
-    pub async fn start() -> Self {
-        Self::start_with_env(&[]).await
+    /// Starts the extension in `mode` and waits until it registered.
+    pub async fn start(mode: Mode) -> Self {
+        Self::start_with_env(mode, &[]).await
     }
 
-    /// Starts the extension with extra environment variables, such as
-    /// `("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper")`.
-    pub async fn start_with_env(env: &[(&str, &str)]) -> Self {
-        let env: Vec<(String, String)> = env
+    /// Starts the extension in `mode` with extra environment variables, such
+    /// as `("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper")`.
+    pub async fn start_with_env(mode: Mode, env: &[(&str, &str)]) -> Self {
+        let mut env: Vec<(String, String)> = env
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        if mode == Mode::Next {
+            env.push(("DASH0_NEXT".to_string(), "true".to_string()));
+        }
         let dash0 = FakeDash0::start().await;
         let lambda = FakeLambda::start().await;
         let extension = Extension::start(&lambda, &dash0, &env);

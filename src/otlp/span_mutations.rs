@@ -38,7 +38,20 @@ pub fn build_missing_handler_span(invocation_id: &str) {
         );
     });
     let return_value = invocation_entry::get_return_value(invocation_id);
-    if let Some(trace) = build_synthetic_trace(invocation_id, None, return_value.as_deref(), &[]) {
+    // DASH0_NEXT builds this span later, possibly at the next INVOKE, so it
+    // ends at runtimeDone. The default mode builds it on arrival of runtimeDone.
+    let end_time_nanos = if crate::config::is_next() {
+        invocation_entry::get_end_time(invocation_id).map(|t| (t * 1_000_000.0) as u64)
+    } else {
+        None
+    };
+    if let Some(trace) = build_synthetic_trace(
+        invocation_id,
+        None,
+        return_value.as_deref(),
+        &[],
+        end_time_nanos,
+    ) {
         invocation_entry::store_trace_by_id(invocation_id, trace);
     }
 }
@@ -48,11 +61,14 @@ pub fn drop_duplicate_java_instrumenations(decoded: &ExportTraceServiceRequest) 
     scope_name.as_deref() == Some("io.opentelemetry.aws-lambda-core-1.0")
 }
 
+/// Builds the handler span the extension creates itself. It ends at
+/// `end_time_nanos` when given, else now; an exception event gets the same time.
 pub fn build_synthetic_trace(
     invocation_id: &str,
     error_type: Option<&str>,
     return_value: Option<&str>,
     existing_traces: &[StoredTrace],
+    end_time_nanos: Option<u64>,
 ) -> Option<StoredTrace> {
     if crate::config::user::is_telemetry_traces_disabled() {
         return None;
@@ -69,6 +85,7 @@ pub fn build_synthetic_trace(
     let start_nanos = invocation_entry::get_start_time(invocation_id)
         .map(|t| (t * 1_000_000.0) as u64)
         .unwrap_or(now_nanos);
+    let end_nanos = end_time_nanos.unwrap_or(now_nanos);
 
     let mut attributes = crate::otlp::span_creation::get_span_attributes(invocation_id);
 
@@ -101,7 +118,7 @@ pub fn build_synthetic_trace(
         }
     }
 
-    let exception_result = create_exception_event(error_type, return_value, now_nanos);
+    let exception_result = create_exception_event(error_type, return_value, end_nanos);
     let (events, status) = match exception_result {
         Some((event, err_type)) => (
             vec![event],
@@ -121,7 +138,7 @@ pub fn build_synthetic_trace(
         name: span_name,
         kind: SpanKind::Internal as i32,
         start_time_unix_nano: start_nanos,
-        end_time_unix_nano: now_nanos,
+        end_time_unix_nano: end_nanos,
         attributes,
         events,
         links: sqs_links,
@@ -185,12 +202,12 @@ pub fn build_synthetic_trace(
 fn create_exception_event(
     error_type: Option<&str>,
     return_value: Option<&str>,
-    now_nanos: u64,
+    time_nanos: u64,
 ) -> Option<(Event, String)> {
     if let Some(err) = error_type {
         return Some((
             Event {
-                time_unix_nano: now_nanos,
+                time_unix_nano: time_nanos,
                 name: "exception".to_string(),
                 attributes: vec![
                     KeyValue {
@@ -261,7 +278,7 @@ fn create_exception_event(
 
                 return Some((
                     Event {
-                        time_unix_nano: now_nanos,
+                        time_unix_nano: time_nanos,
                         name: "exception".to_string(),
                         attributes: attributes,
                         ..Default::default()
@@ -937,7 +954,7 @@ mod tests {
         let invocation_id = "inv-test-1";
         store_event_payload(invocation_id, r#"{"foo":"bar"}"#);
 
-        let trace = build_synthetic_trace(invocation_id, Some("CustomError"), None, &[])
+        let trace = build_synthetic_trace(invocation_id, Some("CustomError"), None, &[], None)
             .expect("trace should build");
 
         assert_eq!(trace.method, Method::POST);
@@ -993,7 +1010,7 @@ mod tests {
     fn builds_trace_without_event_payload() {
         let invocation_id = "inv-test-2";
 
-        let trace = build_synthetic_trace(invocation_id, Some("error"), None, &[])
+        let trace = build_synthetic_trace(invocation_id, Some("error"), None, &[], None)
             .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice())
@@ -1032,6 +1049,7 @@ mod tests {
             None,
             Some(r#"{"statusCode": 200, "body": "{\"records_processed\":1}"}"#),
             &[],
+            None,
         )
         .expect("trace should build");
 
@@ -1062,6 +1080,7 @@ mod tests {
             None,
             Some(r#"{"statusCode": 200, "body": "ok"}"#),
             &[],
+            None,
         )
         .expect("trace should build");
 
@@ -1269,8 +1288,9 @@ mod tests {
         store_trace(invocation_id, trace);
 
         let traces = snapshot_traces();
-        let synthetic = build_synthetic_trace(invocation_id, Some("CopiedError"), None, &traces)
-            .expect("trace should build");
+        let synthetic =
+            build_synthetic_trace(invocation_id, Some("CopiedError"), None, &traces, None)
+                .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(synthetic.body.as_slice())
             .expect("decode synthetic trace");
@@ -1651,7 +1671,7 @@ mod tests {
         let invocation_id = "inv-error-json";
         let error_json = r#"{"errorMessage": "Something went wrong", "errorType": "ValueError", "requestId": "123", "stackTrace": ["line1\n", "line2\n"]}"#;
 
-        let trace = build_synthetic_trace(invocation_id, None, Some(error_json), &[])
+        let trace = build_synthetic_trace(invocation_id, None, Some(error_json), &[], None)
             .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice())
@@ -1834,7 +1854,7 @@ mod tests {
             let return_value =
                 format!(r#"{{"statusCode": {status_code}, "body": "Internal Server Error"}}"#);
 
-            let trace = build_synthetic_trace(&invocation_id, None, Some(&return_value), &[])
+            let trace = build_synthetic_trace(&invocation_id, None, Some(&return_value), &[], None)
                 .expect("should build synthetic trace");
             let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
             let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
@@ -1895,6 +1915,7 @@ mod tests {
             Some("timeout"),
             Some(r#"{"statusCode": 500}"#),
             &[],
+            None,
         )
         .expect("should build synthetic trace");
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
@@ -2007,7 +2028,7 @@ mod tests {
         let flushed = invocation_entry::take_flushable_traces();
         super::remember_flushed_span_ids(invocation_id, &flushed);
 
-        let synthetic = build_synthetic_trace(invocation_id, Some("timeout"), None, &[])
+        let synthetic = build_synthetic_trace(invocation_id, Some("timeout"), None, &[], None)
             .expect("synthetic trace");
         invocation_entry::remove(invocation_id);
         let span = ExportTraceServiceRequest::decode(synthetic.body.as_slice())
@@ -2018,6 +2039,36 @@ mod tests {
             .clone();
         assert_eq!(span.trace_id, trace_id);
         assert_eq!(span.span_id, handler_span_id);
+    }
+
+    #[test]
+    #[serial]
+    fn synthetic_trace_ends_at_the_given_end_time() {
+        // Arrange
+        let invocation_id = "inv-synthetic-end-time";
+        invocation_entry::update(invocation_id, |entry| entry.start_time = 1_000.0);
+
+        // Act
+        let trace = build_synthetic_trace(
+            invocation_id,
+            Some("timeout"),
+            None,
+            &[],
+            Some(1_020_000_000),
+        )
+        .expect("synthetic trace");
+        invocation_entry::remove(invocation_id);
+
+        // Assert
+        let span = ExportTraceServiceRequest::decode(trace.body.as_slice())
+            .unwrap()
+            .resource_spans[0]
+            .scope_spans[0]
+            .spans[0]
+            .clone();
+        assert_eq!(span.start_time_unix_nano, 1_000_000_000);
+        assert_eq!(span.end_time_unix_nano, 1_020_000_000);
+        assert_eq!(span.events[0].time_unix_nano, 1_020_000_000);
     }
 
     #[test]

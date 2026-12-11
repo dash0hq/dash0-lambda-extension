@@ -107,11 +107,22 @@ where
         .await;
 }
 
-/// A port that was free a moment ago, for processes that pick their own.
+/// A free port for a process that binds its own, such as the extension.
+///
+/// Ports come from below Linux's ephemeral range (32768 and up), which the OS
+/// draws from for `:0` binds and outgoing connections. A port that was free a
+/// moment ago could otherwise go to a fake server or a connection of a test
+/// running in parallel before the extension binds it. Each call returns a new
+/// port; the process ID spreads concurrent test processes apart.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 120) as u16 * 100;
+    for _ in 0..100 {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 100;
+        if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in {base}..{}: all 100 are in use", base + 100);
 }

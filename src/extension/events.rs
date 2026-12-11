@@ -99,7 +99,38 @@ async fn flush_if_needed(
         // on shutdown/spindown wait for logs to arrive
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    if crate::config::is_next() {
+        finalize_finished_invocations();
+    }
     crate::otlp::exporter::flush(invocation_id).await;
+    crate::state::invocation_entry::delete_done_invocations();
+}
+
+/// DASH0_NEXT: builds the spans of every successful invocation that finished
+/// since the last call, once each. Runs only in the event loop, after INVOKE
+/// was handled, so the trace context from INVOKE is always known. The
+/// Telemetry receiver exports error invocations itself.
+fn finalize_finished_invocations() {
+    for id in crate::state::invocation_entry::take_finalizable() {
+        crate::otlp::span_mutations::build_missing_handler_span(&id);
+        crate::otlp::span_creation::create_supplementary_spans(&id, true);
+    }
+}
+
+/// DASH0_NEXT: waits until this invocation finished, whichever signal arrives
+/// first or arrived already, then builds its spans and exports.
+async fn wait_for_invocation_finished(invocation_id: &str) {
+    let limit = Duration::from_secs(900); // 15 minutes, the maximum Lambda duration
+    if !crate::state::invocation_entry::wait_until_finished(invocation_id, limit).await {
+        tracing::error!(
+            "[{}] Timeout waiting for invocation {} to finish",
+            crate::log_prefix_with("Extension"),
+            invocation_id
+        );
+        return;
+    }
+    finalize_finished_invocations();
+    crate::otlp::exporter::flush(None).await;
     crate::state::invocation_entry::delete_done_invocations();
 }
 
@@ -220,7 +251,12 @@ pub async fn get_next() {
                 flush_if_needed(event_type, shutdown_reason.as_deref(), invocation_id).await;
 
                 if is_invoke && crate::config::is_send_on_invocation_end() {
-                    wait_for_runtime_done().await;
+                    match invocation_id {
+                        Some(id) if crate::config::is_next() => {
+                            wait_for_invocation_finished(id).await
+                        }
+                        _ => wait_for_runtime_done().await,
+                    }
                 }
             }
         }
