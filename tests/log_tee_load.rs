@@ -127,7 +127,34 @@ async fn run(scenario: Scenario, mb: usize) -> Result {
     run_with(scenario, mb, false).await
 }
 
-/// `split_frames`: write each frame's header and message separately.
+/// Pins every thread of `pid` and a busy thread of this process to CPU 0,
+/// until the returned flag is cleared: the tee's parser, at a lower priority,
+/// then falls behind as on a small Lambda.
+fn starve(pid: u32) -> Arc<std::sync::atomic::AtomicBool> {
+    fn pin(tid: libc::pid_t) {
+        // SAFETY: a zeroed cpu_set_t with CPU 0 set, passed by reference.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(0, &mut set);
+            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        pin(task.unwrap().file_name().to_str().unwrap().parse().unwrap());
+    }
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let running = busy.clone();
+    std::thread::spawn(move || {
+        pin(0);
+        while running.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    });
+    busy
+}
+
+/// `split_frames`: write each frame's header and message separately, while
+/// the extension gets little CPU.
 async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
     // Arrange
     let dir = std::env::temp_dir().join(format!("dash0-tee-load-{}", free_port()));
@@ -205,6 +232,7 @@ async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
         Scenario::TeeWhileExportsBlocked => Some(sandbox.dash0.hold_exports().await),
         _ => None,
     };
+    let busy = split_frames.then(|| starve(pid));
     let cpu_before = cpu_ticks(pid);
     let go = Instant::now();
     stdin.write_all(b"go\n").await.unwrap();
@@ -226,6 +254,9 @@ async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
         .parse()
         .unwrap_or(f64::NAN);
     drop(blocked);
+    if let Some(busy) = busy {
+        busy.store(false, Ordering::Relaxed);
+    }
     sandbox.function.respond(&event.request_id, "{}").await;
     sandbox
         .lambda
@@ -359,7 +390,8 @@ async fn tee_delivers_every_byte_to_the_originals_while_exports_are_blocked() {
 /// frames after a drop are still exported whole, never as header bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn tee_exports_no_frame_headers_when_it_drops_copies_of_split_frames() {
-    // Arrange + Act: exports blocked, so the copies queue up and get dropped.
+    // Arrange + Act: exports blocked and the extension short of CPU, so the
+    // copies queue up and get dropped.
     let result = run_with(Scenario::TeeWhileExportsBlocked, 40, true).await;
 
     // Assert
