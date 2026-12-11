@@ -118,10 +118,11 @@ pub fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let base = 20_000 + (std::process::id() % 120) as u16 * 100;
-    loop {
+    for _ in 0..100 {
         let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 100;
         if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return port;
         }
     }
+    panic!("no free port in {base}..{}: all 100 are in use", base + 100);
 }
