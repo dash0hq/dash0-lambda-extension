@@ -13,6 +13,7 @@ import {
   type LatestVersion,
 } from '../src/release.ts';
 import { FakeLayerStore, RecordingLog } from './fake-store.ts';
+import { LayerError } from '../src/log.ts';
 
 /** Every layer at `version` in each region, with exceptions per region and layer. */
 function regionsAt(version: number, regions: readonly string[], exceptions: Record<string, number> = {}) {
@@ -106,6 +107,12 @@ describe('readRegions', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'regions-')), 'regions.txt');
     writeFileSync(path, 'us-east-1\n\n  eu-west-1 \n');
     assert.deepEqual(readRegions(path), ['us-east-1', 'eu-west-1']);
+  });
+
+  it('refuses a file without regions', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'regions-')), 'regions.txt');
+    writeFileSync(path, '\n  \n');
+    assert.throws(() => readRegions(path), (error) => error instanceof LayerError && /lists no regions/.test(error.message));
   });
 
   it('reads the repository regions.txt', () => {

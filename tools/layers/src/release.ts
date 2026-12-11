@@ -9,10 +9,15 @@ export const LAYERS = DISTROS.map((distro) => `dash0-extension-${distro}`);
 
 /** The regions in a regions.txt file: one per line, blank lines ignored. */
 export function readRegions(path: string): string[] {
-  return readFileSync(path, 'utf8')
+  const regions = readFileSync(path, 'utf8')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '');
+  // Otherwise verify would pass without checking anything.
+  if (regions.length === 0) {
+    throw new LayerError(`${path} lists no regions`);
+  }
+  return regions;
 }
 
 export interface LatestVersion {

@@ -83,4 +83,12 @@ describe('layers.ts', () => {
   it('publishes to AWS_DEFAULT_REGION for an empty --region and no AWS_REGION', async () => {
     assert.equal(await signedPublishRegion(['--region', ''], { AWS_DEFAULT_REGION: 'eu-central-1' }), 'eu-central-1');
   });
+
+  it('refuses to verify an empty regions file instead of passing', () => {
+    const regions = join(mkdtempSync(join(tmpdir(), 'regions-')), 'regions.txt');
+    writeFileSync(regions, '\n');
+    const { status, stderr } = run('verify', '36', '--regions-file', regions);
+    assert.equal(status, 1);
+    assert.match(stderr, /^error: .*regions\.txt lists no regions/);
+  });
 });
