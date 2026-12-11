@@ -192,8 +192,10 @@ build/$(ZIP_NAME_MANUAL): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint 
 	@cd build/stage-manual && zip -r ../$(ZIP_NAME_MANUAL) *
 
 
+# Publishing runs with the release role's AWS credentials in the environment, so
+# the dependencies' install scripts must not run. The tool needs none of them.
 tools/layers/node_modules/.package-lock.json: tools/layers/package-lock.json
-	@cd tools/layers && npm ci --no-audit --no-fund
+	@cd tools/layers && npm ci --ignore-scripts --no-audit --no-fund
 
 python: $(LAMBDA_LAYER_MARKER_PYTHON)
 
