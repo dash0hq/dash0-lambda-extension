@@ -18,16 +18,28 @@ import { LayerError, stderrLog as log } from './log.ts';
 
 const DEFAULT_REGIONS_FILE = resolve(import.meta.dirname, '../../../regions.txt');
 
+function parseCommandLine(argv: string[]) {
+  try {
+    return parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        description: { type: 'string' },
+        version: { type: 'string', default: 'auto' },
+        'regions-file': { type: 'string', default: DEFAULT_REGIONS_FILE },
+      },
+    });
+  } catch (error) {
+    // Such as an option without its value, or an unknown option.
+    if (error instanceof TypeError && 'code' in error && String(error.code).startsWith('ERR_PARSE_ARGS_')) {
+      throw new LayerError(error.message);
+    }
+    throw error;
+  }
+}
+
 async function main(argv: string[]): Promise<void> {
-  const { positionals, values } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      description: { type: 'string' },
-      version: { type: 'string', default: 'auto' },
-      'regions-file': { type: 'string', default: DEFAULT_REGIONS_FILE },
-    },
-  });
+  const { positionals, values } = parseCommandLine(argv);
   const [command, ...args] = positionals;
   const storeFor = (region: string) => new AwsLayerStore(region);
 
@@ -40,15 +52,11 @@ async function main(argv: string[]): Promise<void> {
       if (!isDistro(distro)) {
         throw new LayerError(`distro must be one of ${DISTROS.join(', ')}, got '${distro}'`);
       }
+      // An empty version, such as an unset LAYER_VERSION, means auto.
+      const version = parseVersion(values.version || 'auto');
       await publishLayer(
         new AwsLayerStore(),
-        {
-          distro,
-          layer,
-          zip: readFileSync(zipPath),
-          description: values.description,
-          version: parseVersion(values.version),
-        },
+        { distro, layer, zip: readFileSync(zipPath), description: values.description, version },
         log,
       );
       return;
