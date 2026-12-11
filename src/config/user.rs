@@ -11,14 +11,15 @@ pub fn is_send_on_invocation_end() -> bool {
 }
 
 /// Return true if DASH0_NEXT is set to a truthy value: the preview of the
-/// extension's next behavior. Defaults to false.
+/// extension's next behavior. EXPERIMENT: defaults to true; only a falsy
+/// value turns it off.
 pub fn is_next() -> bool {
     match std::env::var("DASH0_NEXT") {
-        Ok(val) => matches!(
+        Ok(val) => !matches!(
             val.as_str(),
-            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+            "0" | "false" | "FALSE" | "False" | "no" | "NO" | "No" | "n" | "N"
         ),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
