@@ -50,6 +50,7 @@ pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
             Some(error_type),
             None,
             &traces,
+            None,
         ) {
             Some(trace) => {
                 traces.push(trace);

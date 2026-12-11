@@ -229,7 +229,7 @@ pub async fn invocation_response_proxy(
 
         if is_auto_instrumented_disabled() {
             if let Some(trace) =
-                build_synthetic_trace(&id, None, Some(return_payload.as_str()), &Vec::new())
+                build_synthetic_trace(&id, None, Some(return_payload.as_str()), &Vec::new(), None)
             {
                 invocation_entry::store_trace_by_id(&id, trace);
             }

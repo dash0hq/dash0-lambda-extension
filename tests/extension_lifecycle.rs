@@ -48,6 +48,7 @@ in_both_modes!(
     send_on_end_off_exports_each_invocation_at_the_next_invoke,
     invocation_that_finishes_during_a_slow_export_still_gets_its_handler_span,
     error_is_exported_before_the_telemetry_batch_is_answered,
+    send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_ends,
 );
 
 mod duplicate_runtime_done_exports_one_root_span {
@@ -693,4 +694,72 @@ async fn duplicate_error_runtime_done_exports_one_handler_span(mode: Mode) {
     let handler = sandbox.dash0.span_named("handler");
     assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
     sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+/// The REPORT values of a short invocation; only their arrival matters here.
+fn short_report(request_id: &str, time: LambdaTime) -> serde_json::Value {
+    platform_report(
+        request_id,
+        time,
+        ReportMetrics {
+            duration_ms: 20.0,
+            billed_duration_ms: 21.0,
+            memory_size_mb: 128,
+            max_memory_used_mb: 60,
+        },
+    )
+}
+
+async fn send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_ends(mode: Mode) {
+    // Arrange: the extension builds the handler span (wrapper, no SDK), and
+    // without send-on-end it exports req-1 only at the next INVOKE.
+    let sandbox = LambdaSandbox::start_with_env(
+        mode,
+        &[
+            ("DASH0_SEND_ON_INVOCATION_END", "false"),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/dash0_wrapper"),
+        ],
+    )
+    .await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+    let idle = std::time::Duration::from_millis(1000);
+
+    // Act: req-1 takes 20 ms, then the environment sits idle before req-2.
+    let first_started = LambdaTime::now();
+    let first_done = first_started.plus_ms(20);
+    sandbox.lambda.invoke(&first);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            runtime_done_success("req-1", first_done, 20.0),
+            short_report("req-1", first_started.plus_ms(21)),
+        ])
+        .await;
+    tokio::time::sleep(idle).await;
+    sandbox.lambda.invoke(&second);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert: the handler span ends around runtimeDone, not at the next INVOKE.
+    let handler = sandbox
+        .dash0
+        .spans_named("handler")
+        .into_iter()
+        .find(|span| attribute(&span.attributes, "faas.invocation_id").as_deref() == Some("req-1"))
+        .expect("req-1 has a handler span");
+    assert_same_instant(handler.start_time_unix_nano, first_started);
+    let ended_after_done_ms = handler
+        .end_time_unix_nano
+        .saturating_sub(first_done.unix_nanos())
+        / 1_000_000;
+    assert!(
+        ended_after_done_ms < idle.as_millis() as u64 / 2,
+        "the handler span ends {ended_after_done_ms} ms after runtimeDone; \
+         it must not cover the idle time before the next invocation"
+    );
 }

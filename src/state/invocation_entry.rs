@@ -240,6 +240,15 @@ pub fn get_start_time(invocation_id: &str) -> Option<f64> {
         .filter(|&t| t > 0.0)
 }
 
+/// Lightweight getter: returns only the end_time (from runtimeDone).
+pub fn get_end_time(invocation_id: &str) -> Option<f64> {
+    INVOCATION_STORE
+        .lock()
+        .get(invocation_id)
+        .map(|e| e.end_time)
+        .filter(|&t| t > 0.0)
+}
+
 /// Lightweight getter: returns only the handler span_id.
 pub fn get_span_id(invocation_id: &str) -> Option<String> {
     INVOCATION_STORE
