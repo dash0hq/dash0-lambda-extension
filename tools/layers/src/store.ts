@@ -37,10 +37,15 @@ export interface LayerStore {
 /** A LayerStore backed by the Lambda API of one region. */
 export class AwsLayerStore implements LayerStore {
   private readonly client: LambdaClient;
+  // PublishLayerVersion is not idempotent: retrying a call that Lambda carried out
+  // but whose response was lost publishes a second version. Publishing fails
+  // instead, and running the release again recovers from what Lambda lists.
+  private readonly publishClient: LambdaClient;
 
   /** Without a region, uses the one the AWS SDK resolves, such as AWS_REGION. */
   constructor(region?: string) {
     this.client = new LambdaClient({ region, retryMode: 'adaptive', maxAttempts: 10 });
+    this.publishClient = new LambdaClient({ region, maxAttempts: 1 });
   }
 
   async latest(layer: string): Promise<LayerVersion | undefined> {
@@ -63,7 +68,7 @@ export class AwsLayerStore implements LayerStore {
   }
 
   async publish(layer: string, request: PublishRequest): Promise<Published> {
-    const response = await this.client.send(
+    const response = await this.publishClient.send(
       new PublishLayerVersionCommand({
         LayerName: layer,
         Description: request.description,
