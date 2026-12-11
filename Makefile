@@ -204,19 +204,19 @@ java: $(LAMBDA_LAYER_MARKER_JAVA)
 manual: $(LAMBDA_LAYER_MARKER_MANUAL)
 
 $(LAMBDA_LAYER_MARKER_PYTHON): build/$(ZIP_NAME_PYTHON) $(LAYERS_TOOL_DEPS)
-	@$(LAYERS_TOOL) publish python $(LAYER_NAME_PYTHON) build/$(ZIP_NAME_PYTHON) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)"
+	@$(LAYERS_TOOL) publish python $(LAYER_NAME_PYTHON) build/$(ZIP_NAME_PYTHON) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_PYTHON)
 
 $(LAMBDA_LAYER_MARKER_NODE): build/$(ZIP_NAME_NODE) $(LAYERS_TOOL_DEPS)
-	@$(LAYERS_TOOL) publish node $(LAYER_NAME_NODE) build/$(ZIP_NAME_NODE) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)"
+	@$(LAYERS_TOOL) publish node $(LAYER_NAME_NODE) build/$(ZIP_NAME_NODE) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_NODE)
 
 $(LAMBDA_LAYER_MARKER_JAVA): build/$(ZIP_NAME_JAVA) $(LAYERS_TOOL_DEPS)
-	@$(LAYERS_TOOL) publish java $(LAYER_NAME_JAVA) build/$(ZIP_NAME_JAVA) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)"
+	@$(LAYERS_TOOL) publish java $(LAYER_NAME_JAVA) build/$(ZIP_NAME_JAVA) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_JAVA)
 
 $(LAMBDA_LAYER_MARKER_MANUAL): build/$(ZIP_NAME_MANUAL) $(LAYERS_TOOL_DEPS)
-	@$(LAYERS_TOOL) publish manual $(LAYER_NAME_MANUAL) build/$(ZIP_NAME_MANUAL) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)"
+	@$(LAYERS_TOOL) publish manual $(LAYER_NAME_MANUAL) build/$(ZIP_NAME_MANUAL) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_MANUAL)
 
 

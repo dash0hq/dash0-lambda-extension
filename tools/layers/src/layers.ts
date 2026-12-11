@@ -1,7 +1,7 @@
 // Publishes the Dash0 Lambda layers, and resolves and verifies the layer version
 // a release publishes in every region.
 //
-//   node tools/layers/src/layers.ts publish <distro> <layer-name> <zip> --description <text> [--version <N|auto>]
+//   node tools/layers/src/layers.ts publish <distro> <layer-name> <zip> --description <text> [--version <N|auto>] [--region <region>]
 //   node tools/layers/src/layers.ts resolve-version <N|auto>
 //   node tools/layers/src/layers.ts verify <N>
 //
@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { isDistro, DISTROS } from './runtimes.ts';
 import { publishLayer } from './publish.ts';
 import { findDrift, latestVersions, parseVersion, readRegions, resolveVersion } from './release.ts';
-import { AwsLayerStore } from './store.ts';
+import { AwsLayerStore, publishRegion } from './store.ts';
 import { LayerError, stderrLog as log } from './log.ts';
 
 const DEFAULT_REGIONS_FILE = resolve(import.meta.dirname, '../../../regions.txt');
@@ -26,6 +26,7 @@ function parseCommandLine(argv: string[]) {
       options: {
         description: { type: 'string' },
         version: { type: 'string', default: 'auto' },
+        region: { type: 'string' },
         'regions-file': { type: 'string', default: DEFAULT_REGIONS_FILE },
       },
     });
@@ -47,7 +48,7 @@ async function main(argv: string[]): Promise<void> {
     case 'publish': {
       const [distro, layer, zipPath] = args;
       if (!distro || !layer || !zipPath || values.description === undefined) {
-        throw new LayerError('usage: publish <distro> <layer-name> <zip> --description <text> [--version <N|auto>]');
+        throw new LayerError('usage: publish <distro> <layer-name> <zip> --description <text> [--version <N|auto>] [--region <region>]');
       }
       if (!isDistro(distro)) {
         throw new LayerError(`distro must be one of ${DISTROS.join(', ')}, got '${distro}'`);
@@ -55,7 +56,7 @@ async function main(argv: string[]): Promise<void> {
       // An empty version, such as an unset LAYER_VERSION, means auto.
       const version = parseVersion(values.version || 'auto');
       await publishLayer(
-        new AwsLayerStore(),
+        new AwsLayerStore(publishRegion(values.region)),
         { distro, layer, zip: readFileSync(zipPath), description: values.description, version },
         log,
       );

@@ -1,7 +1,11 @@
 // Runs layers.ts as the Makefile and the workflows do. Each case fails on its
 // arguments, before the tool calls AWS.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -14,6 +18,40 @@ function run(...args: string[]) {
     env: { ...process.env, AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test', AWS_ENDPOINT_URL: 'http://127.0.0.1:9' },
   });
   return { status, stdout, stderr };
+}
+
+/**
+ * Runs `publish` against a local Lambda that has no such layer and fails the
+ * publish, and returns the region the publish request was signed for.
+ */
+async function signedPublishRegion(args: string[], env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  let region: string | undefined;
+  const server = createServer((request, response) => {
+    request.resume();
+    if (request.method === 'GET') {
+      response.writeHead(404, { 'x-amzn-errortype': 'ResourceNotFoundException' }).end('{}');
+      return;
+    }
+    region = /Credential=[^/]+\/[^/]+\/([^/]+)\//.exec(request.headers.authorization ?? '')?.[1];
+    response.writeHead(400, { 'x-amzn-errortype': 'InvalidParameterValueException' }).end('{}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const zip = join(mkdtempSync(join(tmpdir(), 'layer-')), 'layer.zip');
+  writeFileSync(zip, 'zip');
+  const child = spawn(process.execPath, [TOOL, 'publish', 'node', 'layer', zip, '--description', 'd', ...args], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: mkdtempSync(join(tmpdir(), 'home-')), // no AWS profile
+      AWS_ACCESS_KEY_ID: 'test',
+      AWS_SECRET_ACCESS_KEY: 'test',
+      AWS_ENDPOINT_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      ...env,
+    },
+    stdio: 'ignore',
+  });
+  await new Promise((resolve) => child.on('exit', resolve));
+  server.close();
+  return region;
 }
 
 describe('layers.ts', () => {
@@ -36,5 +74,13 @@ describe('layers.ts', () => {
     const { status, stderr } = run('publish', 'node', 'layer', 'missing.zip', '--description', 'd', '--version', 'v3');
     assert.equal(status, 1);
     assert.match(stderr, /^error: version must be a positive number or 'auto', got 'v3'/);
+  });
+
+  it('publishes to the --region it is given', async () => {
+    assert.equal(await signedPublishRegion(['--region', 'eu-west-1'], { AWS_REGION: 'us-east-1' }), 'eu-west-1');
+  });
+
+  it('publishes to AWS_DEFAULT_REGION for an empty --region and no AWS_REGION', async () => {
+    assert.equal(await signedPublishRegion(['--region', ''], { AWS_DEFAULT_REGION: 'eu-central-1' }), 'eu-central-1');
   });
 });

@@ -34,6 +34,15 @@ export interface LayerStore {
   makePublic(layer: string, version: number): Promise<boolean>;
 }
 
+/**
+ * The region to publish to: the given one, else AWS_REGION or AWS_DEFAULT_REGION,
+ * as the AWS CLI reads them. The JS SDK reads only AWS_REGION. Undefined leaves
+ * it to the SDK, which reads the profile.
+ */
+export function publishRegion(region: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return region || env.AWS_REGION || env.AWS_DEFAULT_REGION || undefined;
+}
+
 /** A LayerStore backed by the Lambda API of one region. */
 export class AwsLayerStore implements LayerStore {
   private readonly client: LambdaClient;

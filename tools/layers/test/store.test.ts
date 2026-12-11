@@ -9,7 +9,7 @@ import {
   ResourceNotFoundException,
 } from '@aws-sdk/client-lambda';
 import { mockClient } from 'aws-sdk-client-mock';
-import { AwsLayerStore } from '../src/store.ts';
+import { AwsLayerStore, publishRegion } from '../src/store.ts';
 
 const LAYER = 'dash0-extension-node';
 const lambda = mockClient(LambdaClient);
@@ -95,5 +95,20 @@ describe('AwsLayerStore', () => {
       lambda.on(AddLayerVersionPermissionCommand).rejects(new Error('AccessDenied'));
       await assert.rejects(store.makePublic(LAYER, 35), /AccessDenied/);
     });
+  });
+});
+
+describe('publishRegion', () => {
+  it('prefers the given region', () => {
+    assert.equal(publishRegion('eu-west-1', { AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-west-2' }), 'eu-west-1');
+  });
+
+  it('falls back to AWS_REGION, then AWS_DEFAULT_REGION, for a missing or empty region', () => {
+    assert.equal(publishRegion('', { AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-west-2' }), 'us-east-1');
+    assert.equal(publishRegion(undefined, { AWS_DEFAULT_REGION: 'us-west-2' }), 'us-west-2');
+  });
+
+  it('leaves the region to the SDK when nothing sets it', () => {
+    assert.equal(publishRegion('', {}), undefined);
   });
 });
