@@ -82,21 +82,26 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
     if next {
         // Lambda may reset the environment right after this batch is answered
         // (an import error, a timeout, running out of memory), so errors are
-        // exported here, before the answer, as in the default mode. A repeated
-        // runtimeDone of an invocation already marked finished exports nothing.
-        let errors: Vec<(String, String)> = error_invocation_ids
+        // exported here, before the answer, as in the default mode. Each error
+        // is claimed once, so a repeated runtimeDone, in this batch or in one
+        // that arrives during the export, exports nothing.
+        let claimed: Vec<(String, String)> = error_invocation_ids
             .iter()
-            .filter(|(id, _)| !invocation_entry::is_finished(id))
+            .filter(|(id, _)| invocation_entry::claim_error_export(id))
             .cloned()
             .collect();
-        if !errors.is_empty() {
-            crate::otlp::exporter::flush_runtime_errors(&errors).await;
+        if !claimed.is_empty() {
+            crate::otlp::exporter::flush_runtime_errors(&claimed).await;
         }
         // Only after the batch's logs are stored: finishing lets the event
-        // loop export and freeze the environment.
+        // loop export and freeze the environment. An error claimed by another
+        // batch is finished by that batch, once its export is out.
         for id in finished_ids {
-            let exported = error_invocation_ids.iter().any(|(eid, _)| *eid == id);
-            invocation_entry::mark_finished(&id, exported);
+            let is_error = error_invocation_ids.iter().any(|(eid, _)| *eid == id);
+            if is_error && !claimed.iter().any(|(cid, _)| *cid == id) {
+                continue;
+            }
+            invocation_entry::mark_finished(&id, is_error);
         }
         return Ok(Response::builder().status(200).body(empty_body()).unwrap());
     }

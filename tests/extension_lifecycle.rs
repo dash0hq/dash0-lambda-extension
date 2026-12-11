@@ -51,6 +51,40 @@ in_both_modes!(
     send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_ends,
 );
 
+mod error_runtime_done_repeated_in_one_batch_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a batch that repeats an error runtimeDone exports the error twice"]
+    async fn default() {
+        super::error_runtime_done_repeated_in_one_batch_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_in_one_batch_exports_one_handler_span(super::Mode::Next)
+            .await
+    }
+}
+
+mod error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(
+            super::Mode::Next,
+        )
+        .await
+    }
+}
+
 mod duplicate_runtime_done_exports_one_root_span {
     #[tokio::test]
     #[ignore = "known bug: a repeated runtimeDone builds the root span again"]
@@ -762,4 +796,64 @@ async fn send_on_end_off_handler_span_without_an_sdk_ends_when_the_invocation_en
         "the handler span ends {ended_after_done_ms} ms after runtimeDone; \
          it must not cover the idle time before the next invocation"
     );
+}
+
+async fn error_runtime_done_repeated_in_one_batch_exports_one_handler_span(mode: Mode) {
+    // Arrange
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the runtime crashes, and one batch carries its runtimeDone twice.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone(), done])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span(mode: Mode) {
+    // Arrange: the first error batch is exported to a slow backend.
+    let sandbox = LambdaSandbox::start(mode).await;
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    sandbox.function.next().await;
+    let done = runtime_done_error("req-1", started.plus_ms(40), "Runtime.ExitError");
+    let exports_before = sandbox.dash0.exports().len();
+    let slow_backend = sandbox.dash0.hold_exports().await;
+
+    // Act: Lambda repeats the runtimeDone while that export is in flight.
+    let first_batch = sandbox
+        .lambda
+        .send_telemetry(vec![platform_start("req-1", started), done.clone()]);
+    let repeated_batch = async {
+        sandbox.dash0.wait_for_exports(exports_before + 1).await;
+        sandbox.lambda.send_telemetry_now(vec![done.clone()]).await;
+        // The repeat must not let the extension finish before the export did.
+        let finished_during_export = sandbox.lambda.extension_has_finished();
+        drop(slow_backend);
+        finished_during_export
+    };
+    let ((), finished_during_export) = tokio::join!(first_batch, repeated_batch);
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    assert!(
+        !finished_during_export,
+        "the extension asked for the next event before the error was exported"
+    );
+    let handler = sandbox.dash0.span_named("handler");
+    assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
+    sandbox.dash0.span_named(FUNCTION_NAME);
 }

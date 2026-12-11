@@ -143,6 +143,12 @@ impl FakeLambda {
         self.wait_for_next_call_after(calls_before).await;
     }
 
+    /// Whether the extension called `/event/next` again after the last INVOKE
+    /// or SHUTDOWN, without waiting for it.
+    pub fn extension_has_finished(&self) -> bool {
+        *self.state.next_calls.borrow() > *self.next_calls_at_last_event.lock().unwrap()
+    }
+
     pub(crate) async fn wait_for_extension_to_register(&self) {
         self.wait_for_next_call_after(0).await;
     }

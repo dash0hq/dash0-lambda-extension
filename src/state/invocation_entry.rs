@@ -460,6 +460,21 @@ pub fn is_finished(invocation_id: &str) -> bool {
         .is_some_and(|e| e.finished)
 }
 
+/// DASH0_NEXT: claims the export of an error invocation. Returns true once
+/// per invocation; false if it is finished or another caller claimed it.
+/// The claim alone does not finish the invocation: the caller exports, then
+/// calls `mark_finished`, so the event loop cannot freeze the environment
+/// before the export is out.
+pub fn claim_error_export(invocation_id: &str) -> bool {
+    let mut store = INVOCATION_STORE.lock();
+    let entry = store.entry(invocation_id.to_string()).or_default();
+    if entry.finished || entry.finalized {
+        return false;
+    }
+    entry.finalized = true;
+    true
+}
+
 /// DASH0_NEXT: waits until `invocation_id` is finished, or `limit` passes.
 /// Returns whether it finished.
 pub async fn wait_until_finished(invocation_id: &str, limit: std::time::Duration) -> bool {
