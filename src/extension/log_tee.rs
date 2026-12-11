@@ -303,6 +303,14 @@ static SETTLED_CHANGED: Condvar = Condvar::new();
 /// Bytes each channel put into its copy pipe so far.
 static COPIED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Test-only fault injection: a drain thread panics once it took this many
+/// bytes out of its FIFO.
+#[cfg(test)]
+static PANIC_DRAIN_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Test-only fault injection: a parser thread panics on its first copy.
+#[cfg(test)]
+static PANIC_PARSER: AtomicBool = AtomicBool::new(false);
+
 /// What changes at an offset of a copy stream.
 enum Mark {
     /// The invocation the following bytes belong to.
@@ -410,6 +418,9 @@ fn spawn_drain(
 /// It waits on the FIFO and on a wake-up pipe. A wake-up from `settle` makes
 /// it note how many bytes the FIFO holds, and once it moved them, tell the
 /// parser which copied offset settles.
+///
+/// A panic falls back the same way as an error. `reader` stays owned here,
+/// outside the unwinding, so the FIFO stays open for `forward_forever`.
 fn drain(channel: Channel, reader: File, copy: i32, wake: i32) {
     let fifo = reader.as_raw_fd();
     // SAFETY: the reader's fd stays open for the life of this thread.
@@ -436,7 +447,8 @@ fn drain(channel: Channel, reader: File, copy: i32, wake: i32) {
         asked: 0,
         settle_at: None,
     };
-    let e = tee.run(wake);
+    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tee.run(wake)))
+        .unwrap_or_else(|panic| panicked("drain", panic));
     drain_stopped(channel, e);
     tee.forward_forever();
 }
@@ -522,6 +534,10 @@ impl Tee {
 
     /// Moves one chunk. Returns false once the FIFO is empty.
     fn step(&mut self) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if self.consumed >= PANIC_DRAIN_AT.load(Ordering::SeqCst) {
+            panic!("injected drain panic");
+        }
         self.note_marks();
         match ORIGINALS[self.channel.index()].get() {
             Some(original) if self.zero_copy => self.tee_and_splice(original.as_raw_fd()),
@@ -807,6 +823,16 @@ fn parse_copies(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
         libc::setpriority(libc::PRIO_PROCESS as _, tid, 10);
     }
+    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse(channel, copies, store)
+    }))
+    .unwrap_or_else(|panic| panicked("parser", panic));
+    drain_stopped(channel, e);
+    discard_copies(channel, copies);
+}
+
+/// Parses copies until the copy pipe fails.
+fn parse(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) -> std::io::Error {
     let index = channel.index();
     let mut parser = Parser::default();
     let mut buf = vec![0u8; CHUNK];
@@ -816,15 +842,18 @@ fn parse_copies(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) {
         // SAFETY: copies is a blocking pipe read end; buf is writable.
         let n = unsafe { libc::read(copies, buf.as_mut_ptr().cast(), buf.len()) };
         if n == 0 {
-            let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "copy pipe closed");
-            return drain_stopped(channel, e);
+            return std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "copy pipe closed");
         }
         if n < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return drain_stopped(channel, e);
+            return e;
+        }
+        #[cfg(test)]
+        if PANIC_PARSER.load(Ordering::SeqCst) {
+            panic!("injected parser panic");
         }
         let n = n as usize;
         let mut start = 0;
@@ -869,6 +898,34 @@ fn wake_pipe() -> std::io::Result<[i32; 2]> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(fds)
+}
+
+/// Once a parser stopped, reads and drops the copies, and the marks the drain
+/// thread keeps adding for them, so neither piles up. The drain thread keeps
+/// teeing as before; settle no longer waits for this channel.
+fn discard_copies(channel: Channel, copies: i32) {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        // SAFETY: copies is a blocking pipe read end; buf is writable.
+        let n = unsafe { libc::read(copies, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            SEGMENTS[channel.index()].lock().clear();
+        } else if n == 0
+            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            return;
+        }
+    }
+}
+
+/// A panic in a tee thread, as the error its fallback reports.
+fn panicked(thread: &str, panic: Box<dyn std::any::Any + Send>) -> std::io::Error {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    std::io::Error::other(format!("the {thread} thread panicked: {message}"))
 }
 
 /// A channel nobody parses can never settle; settle must not wait for it.
@@ -1405,6 +1462,136 @@ mod tests {
             settles
                 .iter()
                 .all(|&(settled, took)| settled && took < Duration::from_millis(60)),
+            "{settles:?}"
+        );
+    }
+
+    /// Makes a pipe the original of `channel` and reads it like Lambda, as
+    /// fast as it can. Returns the bytes that arrived so far.
+    fn capture_original(channel: Channel) -> std::sync::Arc<Mutex<Vec<u8>>> {
+        let mut fds = [-1; 2];
+        // SAFETY: fds has room for two descriptors.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: both descriptors were just created and are owned here.
+        let (mut lambda, original) = unsafe {
+            use std::os::fd::FromRawFd;
+            (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))
+        };
+        let _ = ORIGINALS[channel.index()].set(original);
+        let arrived = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = arrived.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = lambda.read(&mut buf) {
+                sink.lock().extend_from_slice(&buf[..n]);
+            }
+        });
+        arrived
+    }
+
+    /// Writes `bytes` to the FIFO at `path` from another thread, like the
+    /// runtime; the receiver gets the result once the write returns.
+    fn write_like_the_runtime(
+        path: PathBuf,
+        bytes: Vec<u8>,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let written = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut fifo| fifo.write_all(&bytes));
+            let _ = done.send(written);
+        });
+        result
+    }
+
+    /// 8 MiB that show any byte lost, repeated or out of order.
+    fn runtime_output() -> Vec<u8> {
+        (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn wait_for_bytes(arrived: &Mutex<Vec<u8>>, len: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while arrived.lock().len() < len && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_drain_thread_that_panics_keeps_forwarding_every_byte_to_the_original() {
+        if !alone() {
+            return run_alone(
+                "a_drain_thread_that_panics_keeps_forwarding_every_byte_to_the_original",
+                &[],
+            );
+        }
+        // Arrange: stdout's drain thread panics once it moved 64 KiB.
+        fn ignore(_: Vec<TelemetryLog>) {}
+        let dir = crate::config::user::log_tee_dir();
+        let arrived = capture_original(Channel::Stdout);
+        PANIC_DRAIN_AT.store(64 * 1024, Ordering::SeqCst);
+        spawn_tee(&dir, ignore);
+        let output = runtime_output();
+
+        // Act: far more than the FIFO holds.
+        let written = write_like_the_runtime(dir.join("out"), output.clone());
+
+        // Assert: the runtime never blocks, and every byte arrives once, in order.
+        let written = written.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(written, Ok(Ok(()))), "runtime write: {written:?}");
+        wait_for_bytes(&arrived, output.len());
+        let arrived = arrived.lock();
+        assert!(
+            *arrived == output,
+            "{} of {} bytes arrived intact",
+            arrived.len(),
+            output.len()
+        );
+    }
+
+    #[test]
+    fn a_parser_that_panics_leaves_forwarding_intact_and_settle_prompt() {
+        if !alone() {
+            return run_alone(
+                "a_parser_that_panics_leaves_forwarding_intact_and_settle_prompt",
+                &[],
+            );
+        }
+        // Arrange: stdout's parser panics on its first copy.
+        fn ignore(_: Vec<TelemetryLog>) {}
+        let dir = crate::config::user::log_tee_dir();
+        let arrived = capture_original(Channel::Stdout);
+        PANIC_PARSER.store(true, Ordering::SeqCst);
+        spawn_tee(&dir, ignore);
+        let output = runtime_output();
+
+        // Act
+        let written = write_like_the_runtime(dir.join("out"), output.clone());
+        let written = written.recv_timeout(Duration::from_secs(10));
+        let mut settles = Vec::new();
+        for _ in 0..10 {
+            let started = Instant::now();
+            let settled = settle(Duration::from_millis(500));
+            settles.push((settled, started.elapsed()));
+        }
+
+        // Assert: the runtime's bytes all arrive; settle no longer waits
+        // for a parser that is gone.
+        assert!(matches!(written, Ok(Ok(()))), "runtime write: {written:?}");
+        wait_for_bytes(&arrived, output.len());
+        let arrived = arrived.lock();
+        assert!(
+            *arrived == output,
+            "{} of {} bytes arrived intact",
+            arrived.len(),
+            output.len()
+        );
+        assert!(
+            settles
+                .iter()
+                .all(|&(settled, took)| settled && took < Duration::from_millis(50)),
             "{settles:?}"
         );
     }
