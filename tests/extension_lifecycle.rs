@@ -731,6 +731,68 @@ fn spawn_tee_runtime(
     command.spawn().unwrap()
 }
 
+/// The types of the extension's Telemetry API subscription, once it made one.
+async fn subscribed_types(sandbox: &LambdaSandbox) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(s) = sandbox.lambda.telemetry_subscriptions().first() {
+            return serde_json::from_slice::<serde_json::Value>(&s.body).unwrap()["types"].clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no subscription");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn with_the_log_tee_running_telemetry_delivers_no_function_records() {
+    // Arrange: a function with the wrapper.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let env = [
+        ("_DASH0_LOG_TEE_DIR", dir_text.as_str()),
+        ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+    ];
+
+    // Act: as on Lambda, the runtime starts while the extension is still in
+    // its init phase, and the wrapper redirects its output through the tee.
+    let runtime = async {
+        while !dir.join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        spawn_tee_runtime(r#"source "$SHARED_SH"; setup_log_tee; sleep 5"#, &dir, &[])
+    };
+    let (sandbox, _runtime) =
+        tokio::join!(LambdaSandbox::start_with_env(Mode::Next, &env), runtime);
+    let types = subscribed_types(&sandbox).await;
+
+    // Assert: the tee carries the function's logs; Telemetry would send them twice.
+    assert_eq!(types, serde_json::json!(["platform"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn when_the_wrapper_does_not_start_the_log_tee_telemetry_still_delivers_function_records() {
+    // Arrange: a function with the wrapper configured, whose runtime never
+    // sets up the tee.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
+
+    // Act
+    let types = subscribed_types(&sandbox).await;
+
+    // Assert: after the wait, the logs come from Telemetry as without the tee.
+    assert_eq!(types, serde_json::json!(["platform", "function"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

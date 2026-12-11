@@ -304,8 +304,21 @@ pub fn build_payload_log(
     })
 }
 
+/// Hex trace and span IDs as OTLP bytes; all zeros when absent or invalid.
+fn decode_ids(trace_id: Option<&str>, span_id: Option<&str>) -> (Vec<u8>, Vec<u8>) {
+    let decode = |hex_id: Option<&str>, len: usize| {
+        hex_id
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|id| id.len() == len)
+            .unwrap_or_else(|| vec![0u8; len])
+    };
+    (decode(trace_id, 16), decode(span_id, 8))
+}
+
 pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
-    let mut log_records = Vec::new();
+    let mut log_records = Vec::with_capacity(logs.len());
+    // The decoded IDs of the invocation the previous line belonged to.
+    let mut invocation_ids: Option<(String, (Vec<u8>, Vec<u8>))> = None;
     for log in logs {
         // Determine the log body based on log type
         let body_message = if log.r#type == "function" {
@@ -387,27 +400,23 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             });
 
             // Use trace/span IDs from the log entry itself if present,
-            // otherwise fall back to looking them up from the invocation entry.
-            let (tid_opt, sid_opt) = if log.trace_id.is_some() || log.span_id.is_some() {
-                (log.trace_id.clone(), log.span_id.clone())
+            // otherwise fall back to looking them up from the invocation entry,
+            // once per run of lines of the same invocation.
+            (trace_id, span_id) = if log.trace_id.is_some() || log.span_id.is_some() {
+                decode_ids(log.trace_id.as_deref(), log.span_id.as_deref())
             } else {
-                invocation_entry::get_trace_span_ids_for_logs(invocation_id).unwrap_or((None, None))
+                match &invocation_ids {
+                    Some((id, ids)) if id == invocation_id => ids.clone(),
+                    _ => {
+                        let (tid, sid) =
+                            invocation_entry::get_trace_span_ids_for_logs(invocation_id)
+                                .unwrap_or((None, None));
+                        let ids = decode_ids(tid.as_deref(), sid.as_deref());
+                        invocation_ids = Some((invocation_id.clone(), ids.clone()));
+                        ids
+                    }
+                }
             };
-
-            if let Some(ref tid_hex) = tid_opt {
-                if let Ok(tid) = hex::decode(tid_hex) {
-                    if tid.len() == 16 {
-                        trace_id = tid;
-                    }
-                }
-            }
-            if let Some(ref sid_hex) = sid_opt {
-                if let Ok(sid) = hex::decode(sid_hex) {
-                    if sid.len() == 8 {
-                        span_id = sid;
-                    }
-                }
-            }
         }
 
         for (key, value) in &log.custom_attributes {

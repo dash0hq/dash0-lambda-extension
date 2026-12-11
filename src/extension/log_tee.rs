@@ -89,6 +89,32 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Whether the Telemetry API can leave out `function` records because the
+/// tee carries the runtime's output. Lambda starts the runtime once the
+/// extension registered, so the wrapper redirects it while the extension
+/// subscribes; this waits up to `limit` for that. Without the wrapper, or
+/// when it does not come up in time, Telemetry keeps delivering them.
+pub async fn carries_function_logs(limit: Duration) -> bool {
+    if !crate::config::user::is_log_tee_enabled()
+        || std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err()
+    {
+        return false;
+    }
+    let deadline = Instant::now() + limit;
+    while !is_active() {
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                "[{}] Log tee: the wrapper did not start within {} ms; function logs come from the Telemetry API",
+                crate::log_prefix(),
+                limit.as_millis()
+            );
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    true
+}
+
 /// Creates the FIFOs and starts the readers. Call before registering with the
 /// Extensions API. Does nothing when the tee is disabled, except removing a
 /// stale ready file, so the wrapper never redirects to a dead tee.
