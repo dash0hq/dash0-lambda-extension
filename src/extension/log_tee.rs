@@ -44,6 +44,9 @@ const MAX_LINE: usize = 256 * 1024;
 /// Larger frame lengths are corrupt; the bytes are kept as text instead.
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
+/// The FIFOs `start` creates.
+const FIFOS: [&str; 3] = ["tl", "out", "err"];
+
 #[derive(Clone, Copy)]
 enum Channel {
     TelemetryLogFd,
@@ -1002,6 +1005,329 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(texts(&records)[0].ends_with("rest"));
         assert!(parser.partial.is_empty());
+    }
+
+    /// Set in a child process that runs one test by itself.
+    const ALONE: &str = "DASH0_TEE_TEST_ALONE";
+
+    fn alone() -> bool {
+        std::env::var_os(ALONE).is_some()
+    }
+
+    /// Runs the test `name` by itself in a new process of this test binary,
+    /// with `env` and a fresh tee directory: it starts the tee's threads or
+    /// changes process limits, which other tests must not share.
+    fn run_alone(name: &str, env: &[(&str, &str)]) {
+        let path = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+        let dir = std::env::temp_dir().join(format!("dash0-{name}-{}", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([path.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .env("_DASH0_LOG_TEE_DIR", &dir)
+            .env_remove("AWS_LAMBDA_EXEC_WRAPPER")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Starts the tee's readers on fresh FIFOs in `dir`.
+    fn spawn_tee(dir: &Path, store: fn(Vec<TelemetryLog>)) {
+        for (channel, reader) in open_fifos(dir).unwrap() {
+            std::thread::spawn(move || drain(channel, reader, store));
+        }
+        while WAKE.iter().any(|w| w.load(Ordering::SeqCst) < 0) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn open_fds() -> Vec<i32> {
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        (0..4096)
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+            .collect()
+    }
+
+    #[test]
+    fn without_the_wrapper_start_creates_no_fifos() {
+        if !alone() {
+            return run_alone(
+                "without_the_wrapper_start_creates_no_fifos",
+                &[("DASH0_NEXT", "true")],
+            );
+        }
+        // Arrange
+        let dir = crate::config::user::log_tee_dir();
+
+        // Act
+        start();
+
+        // Assert: nothing would redirect the runtime, so nothing waits for it.
+        assert!(
+            !dir.join("out").exists(),
+            "FIFOs created without the wrapper"
+        );
+        assert!(!dir.join("ready").exists());
+    }
+
+    #[test]
+    fn start_does_not_mark_the_tee_ready_when_it_cannot_create_its_pipes() {
+        if !alone() {
+            return run_alone(
+                "start_does_not_mark_the_tee_ready_when_it_cannot_create_its_pipes",
+                &[
+                    ("DASH0_NEXT", "true"),
+                    ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+                ],
+            );
+        }
+        // Arrange: room for the FIFOs and one descriptor more, not for a pipe.
+        let dir = crate::config::user::log_tee_dir();
+        let open = open_fds();
+        let wanted = FIFOS.len() + 1;
+        let (mut limit, mut free) = (0, 0);
+        while free < wanted {
+            if !open.contains(&limit) {
+                free += 1;
+            }
+            limit += 1;
+        }
+        let mut rlimit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit on valid rlimit structs.
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlimit);
+            rlimit.rlim_cur = limit as libc::rlim_t;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &rlimit), 0);
+        }
+
+        // Act
+        start();
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Assert: the wrapper must not send the runtime to FIFOs nobody drains.
+        assert!(dir.join("out").exists(), "the FIFOs were not created");
+        assert!(
+            !dir.join("ready").exists(),
+            "ready although the pipes failed"
+        );
+    }
+
+    #[test]
+    fn settle_returns_soon_while_a_background_writer_keeps_the_fifo_full() {
+        if !alone() {
+            return run_alone(
+                "settle_returns_soon_while_a_background_writer_keeps_the_fifo_full",
+                &[],
+            );
+        }
+        // Arrange: the tee in front of an original that Lambda reads at
+        // 64 KiB per millisecond, and a writer that never pauses.
+        fn ignore(_: Vec<TelemetryLog>) {}
+        let dir = crate::config::user::log_tee_dir();
+        spawn_tee(&dir, ignore);
+        let mut fds = [-1; 2];
+        // SAFETY: fds has room for two descriptors.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: both descriptors were just created and are owned here.
+        let (mut lambda, original) = unsafe {
+            use std::os::fd::FromRawFd;
+            (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))
+        };
+        let _ = ORIGINALS[Channel::Stdout.index()].set(original);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = vec![0u8; 64 * 1024];
+            while lambda.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let mut stdout = OpenOptions::new()
+            .write(true)
+            .open(dir.join("out"))
+            .unwrap();
+        let block = format!("{}\n", "z".repeat(4095)).repeat(16);
+        std::thread::spawn(move || loop {
+            stdout.write_all(block.as_bytes()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Act
+        let mut settles = Vec::new();
+        for _ in 0..10 {
+            let started = Instant::now();
+            let settled = settle(Duration::from_millis(100));
+            settles.push((settled, started.elapsed()));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Assert: each settle waits only for the bytes written before it.
+        assert!(
+            settles
+                .iter()
+                .all(|&(settled, took)| settled && took < Duration::from_millis(60)),
+            "{settles:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_is_timed_when_the_tee_copies_it_not_when_it_is_parsed() {
+        if !alone() {
+            return run_alone(
+                "a_line_is_timed_when_the_tee_copies_it_not_when_it_is_parsed",
+                &[],
+            );
+        }
+        // Arrange: a store that takes 200 ms per batch, so parsing lags.
+        static STORED: Mutex<Vec<(String, String)>> = parking_lot::const_mutex(Vec::new());
+        fn slow_store(records: Vec<TelemetryLog>) {
+            std::thread::sleep(Duration::from_millis(200));
+            STORED.lock().extend(
+                records
+                    .into_iter()
+                    .map(|r| (r.record.as_str().unwrap().to_string(), r.time)),
+            );
+        }
+        let dir = crate::config::user::log_tee_dir();
+        spawn_tee(&dir, slow_store);
+        let mut stdout = OpenOptions::new()
+            .write(true)
+            .open(dir.join("out"))
+            .unwrap();
+        stdout.write_all(b"first\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Act
+        let written_at = chrono::Utc::now();
+        stdout.write_all(b"second\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !STORED.lock().iter().any(|(text, _)| text == "second") {
+            assert!(Instant::now() < deadline, "the line was not stored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Assert
+        let time = STORED
+            .lock()
+            .iter()
+            .find(|(t, _)| t == "second")
+            .unwrap()
+            .1
+            .clone();
+        let time = chrono::DateTime::parse_from_rfc3339(&time).unwrap();
+        let late = time.signed_duration_since(written_at).num_milliseconds();
+        assert!((-5..50).contains(&late), "timed {late} ms after the write");
+    }
+
+    #[test]
+    fn a_read_of_empty_lines_is_admitted_at_the_size_it_takes_in_the_buffer() {
+        if !alone() {
+            return run_alone(
+                "a_read_of_empty_lines_is_admitted_at_the_size_it_takes_in_the_buffer",
+                &[("DASH0_MAX_BUFFER_SIZE", "1024")],
+            );
+        }
+        // Arrange: a 1 MiB buffer, and one read of 256 KiB of newlines.
+        let records = Parser::default().push(
+            Channel::Stdout,
+            &vec![b'\n'; 256 * 1024],
+            Some("req-1".into()),
+        );
+
+        // Act
+        store(records);
+
+        // Assert
+        let buffered = crate::otlp::flusher::buffered_bytes();
+        assert!(buffered <= 1024 * 1024, "{buffered} bytes buffered");
+    }
+
+    #[test]
+    fn a_dropped_copy_after_a_frame_header_does_not_garble_the_frames_after_it() {
+        // Arrange: Node writes a frame's header and body as two writes; the
+        // copy of the body was dropped.
+        let mut later = Vec::new();
+        for i in 0..3 {
+            later.extend(frame(
+                0xa55a_0003,
+                1_700_000_000_000_000,
+                &format!("message {i}\n"),
+            ));
+        }
+        let header = &frame(0xa55a_0003, 1_700_000_000_000_000, "lost body")[..FRAME_HEADER];
+        let mut parser = Parser::default();
+
+        // Act
+        let mut records = parser.push(Channel::TelemetryLogFd, header, None);
+        records.extend(parser.push(Channel::TelemetryLogFd, &later, None));
+
+        // Assert
+        assert_eq!(texts(&records), vec!["message 0", "message 1", "message 2"]);
+    }
+
+    #[test]
+    fn a_long_run_is_cut_between_characters() {
+        // Arrange: 3-byte characters, so MAX_LINE falls inside one.
+        let output = "€".repeat(MAX_LINE / 3 + 10);
+        let mut parser = Parser::default();
+
+        // Act
+        let records = parser.push(Channel::Stdout, output.as_bytes(), None);
+
+        // Assert
+        assert_eq!(records.len(), 1);
+        assert!(!texts(&records)[0].contains('\u{fffd}'));
+        assert!(std::str::from_utf8(&parser.partial).is_ok());
+    }
+
+    #[test]
+    fn json_and_text_frames_export_like_the_telemetry_api_delivered_them() {
+        // Arrange: a Python JSON record (frame type JSON | INFO) and a Node
+        // text record, and the records the Telemetry API delivers for them
+        // under the 2022-07-01 schema the extension subscribes with: the
+        // frame body as a string.
+        let json = r#"{"timestamp":"2026-12-11T10:00:00Z","level":"INFO","message":"hi","logger":"root","requestId":"req-1"}"#;
+        let text = "2026-12-11T10:00:00.000Z\t8d1c2a4e-1111-4222-8333-944455556666\tWARN\tcareful";
+        let mut teed = Vec::new();
+        for (frame_type, body) in [
+            (0xa55a_000e, format!("{json}\n")),
+            (0xa55a_0013, format!("{text}\n")),
+        ] {
+            teed.extend(Parser::default().push(
+                Channel::TelemetryLogFd,
+                &frame(frame_type, 1_700_000_000_000_000, &body),
+                Some("req-1".into()),
+            ));
+        }
+        let delivered: Vec<TelemetryLog> = [json, text]
+            .iter()
+            .map(|record| TelemetryLog {
+                record: serde_json::Value::String(record.to_string()),
+                ..teed[0].clone()
+            })
+            .collect();
+
+        // Act
+        let from_tee = crate::otlp::log_mutations::map_logs_to_otlp(&teed);
+        let from_telemetry = crate::otlp::log_mutations::map_logs_to_otlp(&delivered);
+
+        // Assert: same body and severity either way.
+        let summary = |records: &[opentelemetry_proto::tonic::logs::v1::LogRecord]| {
+            records
+                .iter()
+                .map(|r| (r.body.clone(), r.severity_number, r.severity_text.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&from_tee), summary(&from_telemetry));
+        assert_eq!(from_tee[1].severity_text, "WARN");
     }
 
     #[test]

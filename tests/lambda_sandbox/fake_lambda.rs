@@ -40,6 +40,8 @@ struct State {
     telemetry_subscriptions: Mutex<Vec<ReceivedRequest>>,
     /// What reached Lambda from the runtime through the extension's proxy.
     from_runtime: Mutex<Vec<ReceivedRequest>>,
+    /// Counts the runtime's `/runtime/invocation/next` calls that reached Lambda.
+    runtime_next_calls: watch::Sender<usize>,
 }
 
 impl FakeLambda {
@@ -55,6 +57,7 @@ impl FakeLambda {
             registrations: Mutex::default(),
             telemetry_subscriptions: Mutex::default(),
             from_runtime: Mutex::default(),
+            runtime_next_calls: watch::channel(0).0,
         });
 
         let handler_state = state.clone();
@@ -153,6 +156,14 @@ impl FakeLambda {
         self.wait_for_next_call_after(0).await;
     }
 
+    /// Waits until `count` of the runtime's `/next` calls reached Lambda
+    /// through the extension's proxy.
+    pub async fn wait_for_runtime_next_calls(&self, count: usize) {
+        let mut calls = self.state.runtime_next_calls.subscribe();
+        let waited = tokio::time::timeout(WAIT_LIMIT, calls.wait_for(|n| *n >= count)).await;
+        assert!(waited.is_ok(), "the runtime's /next did not reach Lambda");
+    }
+
     // ----- What the extension and the runtime sent -----
 
     pub fn registrations(&self) -> Vec<ReceivedRequest> {
@@ -229,6 +240,7 @@ async fn handle(state: Arc<State>, req: ReceivedRequest) -> Response<Body> {
             response(200, "OK")
         }
         ("GET", "/2018-06-01/runtime/invocation/next") => {
+            state.runtime_next_calls.send_modify(|n| *n += 1);
             let Some(invocation) = state.runtime_events.lock().await.recv().await else {
                 return std::future::pending().await;
             };

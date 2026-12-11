@@ -30,6 +30,7 @@ const WRITER: &str = r#"
 import os, struct, sys, time
 mb = int(sys.argv[1]); result = sys.argv[2]
 rate = float(os.environ.get("RATE_MBPS") or 0)  # 0: as fast as possible
+split = os.environ.get("SPLIT_FRAMES") == "1"
 fd = int(os.environ["_LAMBDA_TELEMETRY_LOG_FD"])
 records = mb * 1024 // 2
 line = b"x" * (1023) + b"\n"
@@ -46,7 +47,11 @@ def pace(i):
 for i in range(records):
     out.write(line)
     header = struct.pack(">IIQ", 0xa55a0003, len(msg), time.time_ns() // 1000)
-    os.write(fd, header + msg)
+    if split:
+        # Like Node's RIC: the header and the message are two writes.
+        os.write(fd, header); os.write(fd, msg)
+    else:
+        os.write(fd, header + msg)
     pace(i)
 out.flush()
 elapsed = time.perf_counter() - start
@@ -78,6 +83,9 @@ struct Result {
     extension_cpu_ms: u64,
     extension_peak_rss_mb: f64,
     exported_logs: usize,
+    /// Exported records with bytes that are neither a line nor a message,
+    /// such as frame headers.
+    garbled_logs: usize,
     drops: String,
 }
 
@@ -116,6 +124,11 @@ fn count_bytes(mut reader: impl Read + Send + 'static) -> Arc<AtomicUsize> {
 }
 
 async fn run(scenario: Scenario, mb: usize) -> Result {
+    run_with(scenario, mb, false).await
+}
+
+/// `split_frames`: write each frame's header and message separately.
+async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
     // Arrange
     let dir = std::env::temp_dir().join(format!("dash0-tee-load-{}", free_port()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -159,6 +172,7 @@ async fn run(scenario: Scenario, mb: usize) -> Result {
             "RATE_MBPS",
             std::env::var("TEE_LOAD_RATE_MBPS").unwrap_or_default(),
         )
+        .env("SPLIT_FRAMES", if split_frames { "1" } else { "0" })
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -220,7 +234,18 @@ async fn run(scenario: Scenario, mb: usize) -> Result {
 
     let delivered_ok = stdout_count.load(Ordering::Relaxed) == expected_stdout
         && tl_count.load(Ordering::Relaxed) == expected_tl;
-    let exported_logs = sandbox.dash0.logs().len();
+    let logs = sandbox.dash0.logs();
+    let exported_logs = logs.len();
+    let garbled_logs = logs
+        .iter()
+        .filter(|l| {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            matches!(
+                l.body.as_ref().and_then(|b| b.value.as_ref()),
+                Some(Value::StringValue(s)) if s.chars().any(|c| c == '\u{fffd}' || c.is_control())
+            )
+        })
+        .count();
     let mut drops: Vec<String> = Vec::new();
     for line in sandbox.extension.log_lines_containing("Dropped") {
         if let Some(bytes) = line
@@ -254,6 +279,7 @@ async fn run(scenario: Scenario, mb: usize) -> Result {
         extension_cpu_ms,
         extension_peak_rss_mb,
         exported_logs,
+        garbled_logs,
         drops,
     }
 }
@@ -317,5 +343,30 @@ async fn tee_delivers_every_byte_to_the_originals_while_exports_are_blocked() {
     assert!(
         result.delivered_ok,
         "bytes missing at the original channels"
+    );
+}
+
+/// Runs in the normal suite: when the tee drops copies of a runtime that
+/// writes each frame's header and message separately, as Node's does, the
+/// frames after a drop are still exported whole, never as header bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn tee_exports_no_frame_headers_when_it_drops_copies_of_split_frames() {
+    // Arrange + Act: exports blocked, so the copies queue up and get dropped.
+    let result = run_with(Scenario::TeeWhileExportsBlocked, 40, true).await;
+
+    // Assert
+    assert!(
+        result.delivered_ok,
+        "bytes missing at the original channels"
+    );
+    assert!(
+        result.drops.contains("copy queue full"),
+        "no copy was dropped: {}",
+        result.drops
+    );
+    assert_eq!(
+        result.garbled_logs, 0,
+        "of {} exported logs",
+        result.exported_logs
     );
 }
