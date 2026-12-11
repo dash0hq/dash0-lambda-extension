@@ -127,7 +127,7 @@ async fn run(scenario: Scenario, mb: usize) -> Result {
     run_with(scenario, mb, false).await
 }
 
-/// Pins every thread of `pid` and a busy thread of this process to CPU 0,
+/// Pins every thread of `pid` and three busy threads of this process to CPU 0,
 /// until the returned flag is cleared: the tee's parser, at a lower priority,
 /// then falls behind as on a small Lambda.
 fn starve(pid: u32) -> Arc<std::sync::atomic::AtomicBool> {
@@ -143,13 +143,15 @@ fn starve(pid: u32) -> Arc<std::sync::atomic::AtomicBool> {
         pin(task.unwrap().file_name().to_str().unwrap().parse().unwrap());
     }
     let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let running = busy.clone();
-    std::thread::spawn(move || {
-        pin(0);
-        while running.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
-    });
+    for _ in 0..3 {
+        let running = busy.clone();
+        std::thread::spawn(move || {
+            pin(0);
+            while running.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+    }
     busy
 }
 
@@ -210,12 +212,16 @@ async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
         .env("SPLIT_FRAMES", if split_frames { "1" } else { "0" })
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        // Lambda's stdout and stderr are pipes; the wrapper tees nothing else.
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = runtime.stdin.take().unwrap();
     let stdout = runtime.stdout.take().unwrap().into_owned_fd().unwrap();
     let stdout_count = count_bytes(std::fs::File::from(stdout));
+    let stderr = runtime.stderr.take().unwrap().into_owned_fd().unwrap();
+    let _stderr_count = count_bytes(std::fs::File::from(stderr));
     let tl_reader = std::fs::File::open(&tl_original).unwrap();
     let tl_count = count_bytes(tl_reader);
 
