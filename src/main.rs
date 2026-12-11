@@ -1,3 +1,8 @@
+// mimalloc parses logs about 20% faster than musl's allocator on Lambda; its
+// options are set in opt/entrypoint to keep its memory use low.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::net::SocketAddr;
 
 use hyper::server::conn::http1;
