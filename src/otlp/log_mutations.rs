@@ -1,3 +1,4 @@
+use crate::extension::log_tee::{LOG_TEE_DROPPED, LOG_TEE_STOPPED};
 use crate::state::invocation_data::TelemetryLog;
 use crate::state::invocation_entry;
 use chrono::DateTime;
@@ -104,6 +105,32 @@ fn format_platform_logs_dropped_message(
         count("droppedRecords"),
         count("droppedBytes"),
         reason
+    )
+}
+
+/// Formats the log tee's report that a channel stopped copying.
+fn format_log_tee_stopped_message(record: &serde_json::Map<String, serde_json::Value>) -> String {
+    let channel = match record.get("channel").and_then(|v| v.as_str()) {
+        Some("log_fd") => "the log fd",
+        Some(channel) => channel,
+        None => "a channel",
+    };
+    format!(
+        "Log tee stopped copying {}: function logs from this channel are missing from Dash0 until the execution environment is recycled",
+        channel
+    )
+}
+
+/// Formats the log tee's report that it dropped copies during an invocation,
+/// like a platform.logsDropped record.
+fn format_log_tee_dropped_message(record: &serde_json::Map<String, serde_json::Value>) -> String {
+    let bytes = record
+        .get("droppedBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    format!(
+        "{} bytes of function logs were not exported to Dash0 because the extension fell behind; CloudWatch has them",
+        bytes
     )
 }
 
@@ -353,6 +380,18 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             } else {
                 None
             }
+        } else if log.r#type == LOG_TEE_STOPPED {
+            if let serde_json::Value::Object(record) = &log.record {
+                Some(format_log_tee_stopped_message(record))
+            } else {
+                None
+            }
+        } else if log.r#type == LOG_TEE_DROPPED {
+            if let serde_json::Value::Object(record) = &log.record {
+                Some(format_log_tee_dropped_message(record))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -432,12 +471,39 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             });
         }
 
+        // The log tee's reports carry what they are about as attributes.
+        if let serde_json::Value::Object(record) = &log.record {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            let attribute =
+                |key: &str, value: Value| opentelemetry_proto::tonic::common::v1::KeyValue {
+                    key: key.to_string(),
+                    value: Some(AnyValue { value: Some(value) }),
+                };
+            if log.r#type == LOG_TEE_STOPPED {
+                if let Some(channel) = record.get("channel").and_then(|v| v.as_str()) {
+                    attributes.push(attribute(
+                        crate::otlp::attributes::DASH0_FAAS_LOG_CHANNEL,
+                        Value::StringValue(channel.to_string()),
+                    ));
+                }
+            } else if log.r#type == LOG_TEE_DROPPED {
+                if let Some(bytes) = record.get("droppedBytes").and_then(|v| v.as_i64()) {
+                    attributes.push(attribute(
+                        crate::otlp::attributes::DASH0_FAAS_LOG_DROPPED_BYTES,
+                        Value::IntValue(bytes),
+                    ));
+                }
+            }
+        }
+
         // Platform logs and dash0_payload logs are synthetic entries emitted by the
         // extension itself, so INFO is accurate for them. For actual user log
         // lines, only set a severity when we could parse one from the message;
         // otherwise leave it unset (UNSPECIFIED / empty text) rather than
         // guessing INFO.
-        let severity: Option<String> = if log.r#type == "platform.logsDropped" {
+        let severity: Option<String> = if log.r#type == LOG_TEE_STOPPED {
+            Some("ERROR".to_string())
+        } else if log.r#type == "platform.logsDropped" || log.r#type == LOG_TEE_DROPPED {
             Some("WARN".to_string())
         } else if is_platform_log || is_dash0_payload_log {
             Some("INFO".to_string())

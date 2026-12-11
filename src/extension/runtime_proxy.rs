@@ -76,6 +76,7 @@ async fn finish_responded_invocation() {
             responded.as_deref().unwrap_or("the last invocation")
         );
     }
+    crate::extension::log_tee::report_losses();
     let Some(id) = responded else {
         return;
     };

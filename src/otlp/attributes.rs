@@ -47,6 +47,10 @@ pub const DASH0_FAAS_EVENT_BRIDGE_SOURCE: &str = "dash0.faas.event_bridge_source
 pub const DASH0_FAAS_EVENT_BRIDGE_DETAIL_TYPE: &str = "dash0.faas.event_bridge_detail_type";
 pub const DASH0_FAAS_PAYLOAD_TYPE: &str = "dash0.faas.payload_type";
 pub const DASH0_FAAS_X_AMZN_TRACE_ID: &str = "dash0.faas.x_amzn_trace_id";
+/// The runtime channel a log tee record is about: `stdout`, `stderr` or `log_fd`.
+pub const DASH0_FAAS_LOG_CHANNEL: &str = "dash0.faas.log_channel";
+/// Bytes of function logs the log tee did not export during an invocation.
+pub const DASH0_FAAS_LOG_DROPPED_BYTES: &str = "dash0.faas.log_dropped_bytes";
 
 // Dash0 trigger chain attributes
 pub const DASH0_TRIGGER_CHAIN_DEPTH: &str = "dash0.trigger.chain.depth";

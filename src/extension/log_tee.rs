@@ -69,6 +69,11 @@ impl Channel {
     fn index(self) -> usize {
         self as usize
     }
+
+    /// How the tee's reports to Dash0 name the channel.
+    fn name(self) -> &'static str {
+        ["log_fd", "stdout", "stderr"][self.index()]
+    }
 }
 
 /// Bytes read before the original channel was open.
@@ -85,6 +90,11 @@ static ORIGINALS: [OnceLock<File>; 3] = [OnceLock::new(), OnceLock::new(), OnceL
 static ACK: OnceLock<File> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DROPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Record type of the tee's report that a channel stopped copying.
+pub const LOG_TEE_STOPPED: &str = "dash0.logTee.stopped";
+/// Record type of the tee's report that it dropped copies during an invocation.
+pub const LOG_TEE_DROPPED: &str = "dash0.logTee.dropped";
 
 /// Whether the runtime's logs go through the tee. The Telemetry receiver then
 /// drops `function` records, which would duplicate the tee's.
@@ -376,6 +386,55 @@ pub fn settle(limit: Duration) -> bool {
         }
     }
     true
+}
+
+/// When each channel stopped copying, in µs since the epoch; 0 while it copies.
+static STOPPED_AT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Whether each channel's stop was reported to Dash0.
+static STOP_REPORTED: [AtomicBool; 3] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+/// `DROPPED_COPY_BYTES` as of the last report.
+static REPORTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stores what the tee lost since the last call as logs of the invocation
+/// that just ended, so Dash0 shows it with that invocation: an ERROR for
+/// each channel that stopped copying, once per execution environment, and a
+/// WARN with the bytes of copies dropped. The runtime proxy calls this at
+/// every runtime `/next`. Before the first invocation there is nothing to
+/// attach them to, so they wait for the next call.
+pub fn report_losses() {
+    let Some(id) = crate::state::invocation_data::get_current_invocation_id() else {
+        return;
+    };
+    let log = |micros: u64, r#type: &str, record: serde_json::Value| TelemetryLog {
+        r#type: r#type.to_string(),
+        record,
+        ..function_log("", Some(micros), Some(id.clone()))
+    };
+    let mut records = Vec::new();
+    for channel in Channel::ALL {
+        let at = STOPPED_AT[channel.index()].load(Ordering::SeqCst);
+        if at != 0 && !STOP_REPORTED[channel.index()].swap(true, Ordering::SeqCst) {
+            let record = serde_json::json!({ "channel": channel.name() });
+            records.push(log(at, LOG_TEE_STOPPED, record));
+        }
+    }
+    let dropped = DROPPED_COPY_BYTES.load(Ordering::Relaxed);
+    let new = dropped - REPORTED_DROPS.swap(dropped, Ordering::Relaxed);
+    if new > 0 {
+        let record = serde_json::json!({ "droppedBytes": new });
+        records.push(log(micros_now(), LOG_TEE_DROPPED, record));
+    }
+    if records.is_empty() {
+        return;
+    }
+    // Not admitted against the buffer: a few hundred bytes, and the only
+    // trace in Dash0 of what is missing.
+    crate::state::invocation_entry::store_telemetry_logs(records);
+    crate::otlp::flusher::stored();
 }
 
 fn mark_settled(channel: Channel, barrier: u64) {
@@ -929,7 +988,14 @@ fn panicked(thread: &str, panic: Box<dyn std::any::Any + Send>) -> std::io::Erro
 }
 
 /// A channel nobody parses can never settle; settle must not wait for it.
+/// `report_losses` tells Dash0 at the end of the invocation.
 fn drain_stopped(channel: Channel, e: std::io::Error) {
+    let _ = STOPPED_AT[channel.index()].compare_exchange(
+        0,
+        micros_now().max(1),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
     tracing::error!(
         "[{}] Log tee stopped copying {}: {}",
         crate::log_prefix(),
@@ -1593,6 +1659,144 @@ mod tests {
                 .iter()
                 .all(|&(settled, took)| settled && took < Duration::from_millis(50)),
             "{settles:?}"
+        );
+    }
+
+    /// The records the tee stored, as they are exported to Dash0.
+    fn exported_records() -> Vec<opentelemetry_proto::tonic::logs::v1::LogRecord> {
+        crate::otlp::log_mutations::map_logs_to_otlp(
+            &crate::state::invocation_entry::take_all_telemetry_logs(None),
+        )
+    }
+
+    fn attribute(
+        record: &opentelemetry_proto::tonic::logs::v1::LogRecord,
+        key: &str,
+    ) -> Option<opentelemetry_proto::tonic::common::v1::any_value::Value> {
+        record
+            .attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.clone()?.value)
+    }
+
+    fn string(value: &str) -> Option<opentelemetry_proto::tonic::common::v1::any_value::Value> {
+        Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value.into()))
+    }
+
+    #[test]
+    fn a_drain_thread_that_stops_is_reported_to_dash0_once_with_its_channel() {
+        if !alone() {
+            return run_alone(
+                "a_drain_thread_that_stops_is_reported_to_dash0_once_with_its_channel",
+                &[],
+            );
+        }
+        // Arrange: stdout's drain thread panics on its first chunk, during req-1.
+        fn ignore(_: Vec<TelemetryLog>) {}
+        let dir = crate::config::user::log_tee_dir();
+        let arrived = capture_original(Channel::Stdout);
+        PANIC_DRAIN_AT.store(0, Ordering::SeqCst);
+        spawn_tee(&dir, ignore);
+        crate::state::invocation_data::store_current_invocation_id("req-1");
+        let written = write_like_the_runtime(dir.join("out"), b"line\n".to_vec());
+        let written = written.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(written, Ok(Ok(()))), "runtime write: {written:?}");
+        wait_for_bytes(&arrived, 5);
+
+        // Act: req-1 and two more invocations end.
+        for id in ["req-1", "req-2", "req-3"] {
+            crate::state::invocation_data::store_current_invocation_id(id);
+            report_losses();
+        }
+
+        // Assert: one ERROR record, with req-1, naming the channel.
+        let records = exported_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.severity_text, "ERROR");
+        assert_eq!(record.severity_number, 17);
+        assert_eq!(
+            record.body.clone().and_then(|b| b.value),
+            string(
+                "Log tee stopped copying stdout: function logs from this channel are missing from Dash0 until the execution environment is recycled"
+            )
+        );
+        assert_eq!(
+            attribute(record, crate::otlp::attributes::DASH0_FAAS_LOG_CHANNEL),
+            string("stdout")
+        );
+        assert_eq!(
+            attribute(record, crate::otlp::attributes::FAAS_INVOCATION_ID),
+            string("req-1")
+        );
+    }
+
+    #[test]
+    fn copies_dropped_during_an_invocation_are_reported_once_with_their_bytes() {
+        if !alone() {
+            return run_alone(
+                "copies_dropped_during_an_invocation_are_reported_once_with_their_bytes",
+                &[],
+            );
+        }
+        // Arrange: a parser stuck in its first store for 500 ms, so the copies
+        // of 8 MiB written meanwhile overflow its pipe during req-1.
+        static STALLED: AtomicBool = AtomicBool::new(false);
+        fn stall_once(_: Vec<TelemetryLog>) {
+            if !STALLED.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let dir = crate::config::user::log_tee_dir();
+        let arrived = capture_original(Channel::Stdout);
+        spawn_tee(&dir, stall_once);
+        crate::state::invocation_data::store_current_invocation_id("req-1");
+        let output = runtime_output();
+        let written = write_like_the_runtime(dir.join("out"), output.clone());
+        let written = written.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(written, Ok(Ok(()))), "runtime write: {written:?}");
+        wait_for_bytes(&arrived, output.len());
+        assert!(settle(Duration::from_secs(5)));
+        let parsed = PROGRESS[Channel::Stdout.index()].lock().parsed;
+        let dropped = output.len() as u64 - parsed;
+        assert!(dropped > 0, "nothing was dropped");
+
+        // Act: req-1 ends; req-2 writes a line without drops and ends.
+        report_losses();
+        crate::state::invocation_data::store_current_invocation_id("req-2");
+        let quiet = write_like_the_runtime(dir.join("out"), b"quiet\n".to_vec());
+        assert!(matches!(
+            quiet.recv_timeout(Duration::from_secs(10)),
+            Ok(Ok(()))
+        ));
+        assert!(settle(Duration::from_secs(5)));
+        report_losses();
+
+        // Assert: one WARN record, with req-1 and the bytes it lost.
+        let records = exported_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.severity_text, "WARN");
+        assert_eq!(record.severity_number, 13);
+        assert_eq!(
+            record.body.clone().and_then(|b| b.value),
+            string(&format!(
+                "{dropped} bytes of function logs were not exported to Dash0 because the extension fell behind; CloudWatch has them"
+            ))
+        );
+        assert_eq!(
+            attribute(
+                record,
+                crate::otlp::attributes::DASH0_FAAS_LOG_DROPPED_BYTES
+            ),
+            Some(
+                opentelemetry_proto::tonic::common::v1::any_value::Value::IntValue(dropped as i64)
+            )
+        );
+        assert_eq!(
+            attribute(record, crate::otlp::attributes::FAAS_INVOCATION_ID),
+            string("req-1")
         );
     }
 
