@@ -10,6 +10,15 @@
 # SPDX-License-Identifier: MIT-0
 #
 
+# The extension uses mimalloc. These options keep its memory small: no
+# transparent huge pages, memory committed on demand and returned as soon as
+# it is freed. They add about 5 MB to the extension, against 12 MB with
+# mimalloc's defaults. A MIMALLOC_* variable set on the function wins.
+export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
+export MIMALLOC_ARENA_EAGER_COMMIT="${MIMALLOC_ARENA_EAGER_COMMIT:-0}"
+export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-0}"
+export MIMALLOC_PAGE_COMMIT_ON_DEMAND="${MIMALLOC_PAGE_COMMIT_ON_DEMAND:-1}"
+
 # select the architecture of x86_64 or aarch64
 args=("$@")
 case $(uname -m) in
