@@ -85,6 +85,22 @@ mod error_runtime_done_repeated_during_a_slow_export_exports_one_handler_span {
     }
 }
 
+mod error_runtime_done_repeated_after_cleanup_exports_one_handler_span {
+    #[tokio::test]
+    #[ignore = "known bug: a repeated error runtimeDone exports the error spans again"]
+    async fn default() {
+        super::error_runtime_done_repeated_after_cleanup_exports_one_handler_span(
+            super::Mode::Default,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn next() {
+        super::error_runtime_done_repeated_after_cleanup_exports_one_handler_span(super::Mode::Next)
+            .await
+    }
+}
+
 mod duplicate_runtime_done_exports_one_root_span {
     #[tokio::test]
     #[ignore = "known bug: a repeated runtimeDone builds the root span again"]
@@ -856,4 +872,58 @@ async fn error_runtime_done_repeated_during_a_slow_export_exports_one_handler_sp
     let handler = sandbox.dash0.span_named("handler");
     assert_eq!(exception_types(&handler), vec!["Runtime.ExitError"]);
     sandbox.dash0.span_named(FUNCTION_NAME);
+}
+
+async fn error_runtime_done_repeated_after_cleanup_exports_one_handler_span(mode: Mode) {
+    // Arrange: req-1 crashes, and its entry is deleted after its REPORT and
+    // the next invocation.
+    let sandbox = LambdaSandbox::start(mode).await;
+    let first = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let second = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+    let first_started = LambdaTime::now();
+    sandbox.lambda.invoke(&first);
+    sandbox.function.next().await;
+    let first_done = runtime_done_error("req-1", first_started.plus_ms(40), "Runtime.ExitError");
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", first_started),
+            first_done.clone(),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![short_report("req-1", first_started.plus_ms(41))])
+        .await;
+    let second_started = LambdaTime::now();
+    sandbox.lambda.invoke(&second);
+    let event = sandbox.function.next().await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-2", second_started),
+            runtime_done_success("req-2", second_started.plus_ms(20), 20.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![short_report("req-2", second_started.plus_ms(21))])
+        .await;
+
+    // Act: Lambda repeats req-1's runtimeDone.
+    sandbox.lambda.send_telemetry_now(vec![first_done]).await;
+    sandbox.lambda.shutdown("spindown").await;
+
+    // Assert
+    let handlers = sandbox.dash0.spans_named("handler");
+    let errors: Vec<_> = handlers.iter().filter(|span| is_error(span)).collect();
+    assert_eq!(errors.len(), 1, "req-1's error is exported once");
+    assert_eq!(
+        sandbox.dash0.spans_named(FUNCTION_NAME).len(),
+        2,
+        "one root span per invocation"
+    );
 }

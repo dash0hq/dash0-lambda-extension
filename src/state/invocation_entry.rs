@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use once_cell::sync::Lazy;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -435,6 +435,34 @@ pub fn get_metrics_data(invocation_id: &str) -> Option<MetricsData> {
         })
 }
 
+/// DASH0_NEXT: how many deleted finished invocations `RECENTLY_FINISHED` keeps.
+const RECENTLY_FINISHED_LIMIT: usize = 16;
+
+/// DASH0_NEXT: IDs of finished invocations whose entry was deleted, newest
+/// last, so a runtimeDone that Lambda repeats after cleanup is recognized.
+/// Only finished entries go here, and only DASH0_NEXT finishes entries.
+/// Lock it only while holding `INVOCATION_STORE`.
+static RECENTLY_FINISHED: Lazy<Mutex<VecDeque<String>>> =
+    Lazy::new(|| Mutex::new(VecDeque::with_capacity(RECENTLY_FINISHED_LIMIT)));
+
+fn remember_finished(invocation_id: &str) {
+    let mut recent = RECENTLY_FINISHED.lock();
+    if recent.iter().any(|id| id == invocation_id) {
+        return;
+    }
+    if recent.len() == RECENTLY_FINISHED_LIMIT {
+        recent.pop_front();
+    }
+    recent.push_back(invocation_id.to_string());
+}
+
+fn was_finished_and_deleted(invocation_id: &str) -> bool {
+    RECENTLY_FINISHED
+        .lock()
+        .iter()
+        .any(|id| id == invocation_id)
+}
+
 /// Wakes waiters in `wait_until_finished` whenever an invocation finishes.
 static FINISHED: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
 
@@ -443,21 +471,29 @@ static FINISHED: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new)
 /// nothing for it. Works before or after INVOKE was handled; a repeated call
 /// changes nothing.
 pub fn mark_finished(invocation_id: &str, exported: bool) {
-    update(invocation_id, |entry| {
-        if !entry.finished {
+    {
+        let mut store = INVOCATION_STORE.lock();
+        let deleted = was_finished_and_deleted(invocation_id);
+        let entry = store.entry(invocation_id.to_string()).or_default();
+        if deleted {
+            // A repeat after cleanup recreated the entry: build nothing, and
+            // let delete_done_invocations remove it once its logs are sent.
+            entry.finished = true;
+            entry.finalized = true;
+            entry.state = InvocationState::Done;
+        } else if !entry.finished {
             entry.finished = true;
             entry.finalized = exported;
         }
-    });
+    }
     FINISHED.notify_waiters();
 }
 
-/// DASH0_NEXT: whether the invocation is already marked finished.
+/// DASH0_NEXT: whether the invocation is already marked finished, including
+/// one whose entry was deleted recently.
 pub fn is_finished(invocation_id: &str) -> bool {
-    INVOCATION_STORE
-        .lock()
-        .get(invocation_id)
-        .is_some_and(|e| e.finished)
+    let store = INVOCATION_STORE.lock();
+    store.get(invocation_id).is_some_and(|e| e.finished) || was_finished_and_deleted(invocation_id)
 }
 
 /// DASH0_NEXT: claims the export of an error invocation. Returns true once
@@ -467,6 +503,9 @@ pub fn is_finished(invocation_id: &str) -> bool {
 /// before the export is out.
 pub fn claim_error_export(invocation_id: &str) -> bool {
     let mut store = INVOCATION_STORE.lock();
+    if was_finished_and_deleted(invocation_id) {
+        return false;
+    }
     let entry = store.entry(invocation_id.to_string()).or_default();
     if entry.finished || entry.finalized {
         return false;
@@ -672,6 +711,9 @@ pub fn delete_done_invocations() {
                 crate::log_prefix(),
                 id
             );
+            if entry.finished {
+                remember_finished(id);
+            }
         }
         !should_delete
     });
@@ -689,7 +731,9 @@ pub fn delete_done_invocations() {
                 crate::log_prefix(),
                 id
             );
-            store.remove(&id);
+            if store.remove(&id).is_some_and(|entry| entry.finished) {
+                remember_finished(&id);
+            }
         }
     }
 }
@@ -705,6 +749,16 @@ mod tests {
 
     fn reset_store() {
         INVOCATION_STORE.lock().clear();
+        RECENTLY_FINISHED.lock().clear();
+    }
+
+    /// Finishes an invocation, builds its spans and deletes its entry, as
+    /// the event loop does after its REPORT.
+    fn finish_and_delete(invocation_id: &str) {
+        mark_finished(invocation_id, false);
+        take_finalizable();
+        update(invocation_id, |e| e.state = InvocationState::Done);
+        delete_done_invocations();
     }
 
     fn make_log(invocation_id: Option<&str>) -> TelemetryLog {
@@ -845,6 +899,45 @@ mod tests {
         assert!(get("inv-done").is_none());
         assert!(get("inv-pending").is_some());
         assert!(get("inv-done-with-traces").is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn runtime_done_repeated_after_cleanup_builds_and_exports_nothing() {
+        // Arrange
+        reset_store();
+        finish_and_delete("inv-1");
+        assert!(get("inv-1").is_none());
+
+        // Act: the repeated runtimeDone stores its log, then finishes again.
+        store_telemetry_logs(vec![make_log(Some("inv-1"))]);
+        let claimed = claim_error_export("inv-1");
+        mark_finished("inv-1", false);
+
+        // Assert
+        assert!(!claimed, "the error must not be exported again");
+        assert!(is_finished("inv-1"));
+        assert!(take_finalizable().is_empty(), "no spans are built again");
+        take_all_telemetry_logs(None);
+        delete_done_invocations();
+        assert!(get("inv-1").is_none(), "the recreated entry is deleted");
+    }
+
+    #[test]
+    #[serial]
+    fn recently_finished_record_keeps_only_the_newest_invocations() {
+        // Arrange
+        reset_store();
+
+        // Act
+        for i in 0..=RECENTLY_FINISHED_LIMIT {
+            finish_and_delete(&format!("inv-{i}"));
+        }
+
+        // Assert
+        assert!(!is_finished("inv-0"), "the oldest one is forgotten");
+        assert!(is_finished(&format!("inv-{RECENTLY_FINISHED_LIMIT}")));
+        assert_eq!(RECENTLY_FINISHED.lock().len(), RECENTLY_FINISHED_LIMIT);
     }
 
     #[test]
