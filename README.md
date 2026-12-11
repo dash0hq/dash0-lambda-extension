@@ -107,6 +107,8 @@ The extension layers are published to the following AWS regions:
 
   `DASH0_NEXT` needs at least 256 MB of function memory. Lambda gives a function CPU in proportion to its memory, and at 128 MB the extension parsing logs competes with the handler: a function that logs 100 or more lines per invocation runs 20–35% longer than without `DASH0_NEXT`. Below 256 MB the extension logs a warning at startup and keeps working.
 
+  With the log tee, the function's output passes through the extension process: if the extension crashes or is killed, the function blocks once about 1 MiB of unread output has built up. Set `DASH0_DISABLE_LOG_TEE` if that risk is not acceptable.
+
   Default: `false`.
 
 * `DASH0_DISABLE_LOG_TEE` - When set to `true` together with `DASH0_NEXT`, turns off the log tee and collects function logs from the Telemetry API as without `DASH0_NEXT`. Default: `false`.
