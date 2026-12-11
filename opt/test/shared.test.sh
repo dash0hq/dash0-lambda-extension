@@ -228,10 +228,15 @@ assert_eq "log tee: leaves stdout alone when it is a file, which the extension c
   "unchanged" "$(RUNTIME_STDOUT=file with_tee ok '' '' "$STDOUT_TARGET")"
 
 # Removes the out FIFO right before setup_log_tee opens it, as a restarting extension could.
+VANISH="$(mktemp)"
+trap 'rm -f "$STDERR_FILE" "$VANISH"' EXIT
+cat > "$VANISH" <<'EOF_TRAP'
+set -T
+out_fifo='"$dir/out"'
+trap '[[ $BASH_COMMAND == exec*"$out_fifo" ]] && rm -f "$_DASH0_LOG_TEE_DIR/out"' DEBUG
+EOF_TRAP
 assert_eq "log tee: leaves stdout alone when the FIFO vanishes before it is opened" \
-  "unchanged" "$(with_tee ok '' \
-    'set -T; trap '"'"'[[ $BASH_COMMAND == *"<>\"\$dir/out\""* ]] && rm -f "$2/out"'"'"' DEBUG' \
-    "trap - DEBUG; $STDOUT_TARGET")"
+  "unchanged" "$(with_tee ok '' 'source "$VANISH"' "trap - DEBUG; $STDOUT_TARGET" VANISH="$VANISH")"
 
 assert_eq "log tee: the runtime keeps no descriptor of its original stdout" \
   "fifo" "$(with_tee ok '' 'original=$(stat -L -c %i /proc/$$/fd/1)' '

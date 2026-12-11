@@ -138,7 +138,15 @@ async fn run_with(scenario: Scenario, mb: usize, split_frames: bool) -> Result {
     } else {
         Mode::Next
     };
-    let sandbox = LambdaSandbox::start_with_env(mode, &[("_DASH0_LOG_TEE_DIR", &dir_text)]).await;
+    // The tee starts only for a function with the wrapper.
+    let sandbox = LambdaSandbox::start_with_env(
+        mode,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
 
     let tl_original = dir.join("tl-original");
     let status = std::process::Command::new("mkfifo")

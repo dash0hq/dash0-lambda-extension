@@ -1034,11 +1034,24 @@ async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
     // then writes one framed record and one line each to stdout and stderr.
     let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
     let dir_text = dir.display().to_string();
-    let sandbox =
-        LambdaSandbox::start_with_env(Mode::Next, &[("_DASH0_LOG_TEE_DIR", &dir_text)]).await;
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
+    // Lambda's log channels are pipes; so are the test's.
     let tl_original = dir.with_extension("tl-original");
+    let _ = std::fs::remove_file(&tl_original);
+    let status = std::process::Command::new("mkfifo")
+        .arg(&tl_original)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let script = r#"
-        exec 62>"$TL_ORIGINAL"
+        exec 62<>"$TL_ORIGINAL"
         export _LAMBDA_TELEMETRY_LOG_FD=62
         source "$SHARED_SH"
         setup_log_tee
@@ -1049,6 +1062,12 @@ async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
         read -r done
     "#;
     let mut runtime = spawn_tee_runtime(script, &dir, &[("TL_ORIGINAL", &tl_original)]);
+    let mut original_tl = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tl_original)
+        .await
+        .unwrap();
     let mut stdin = runtime.stdin.take().unwrap();
     let mut original_stdout = runtime.stdout.take().unwrap();
     let mut original_stderr = runtime.stderr.take().unwrap();
@@ -1059,9 +1078,11 @@ async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
     sandbox.lambda.invoke(&invocation);
     let event = sandbox.function.next().await;
     stdin.write_all(b"go\n").await.unwrap();
+    let mut frame = [0u8; 16 + 11];
     let mut stdout_line = [0u8; 12];
     let mut stderr_line = [0u8; 12];
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        original_tl.read_exact(&mut frame).await.unwrap();
         original_stdout.read_exact(&mut stdout_line).await.unwrap();
         original_stderr.read_exact(&mut stderr_line).await.unwrap();
     })
@@ -1084,9 +1105,7 @@ async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
     // Assert: the original channels got the bytes unchanged.
     assert_eq!(&stdout_line, b"stdout line\n");
     assert_eq!(&stderr_line, b"stderr line\n");
-    let frame = std::fs::read(&tl_original).unwrap();
-    assert_eq!(frame.len(), 16 + 11, "one whole frame forwarded");
-    assert!(frame.ends_with(b"framed line"));
+    assert!(frame.ends_with(b"framed line"), "one whole frame forwarded");
     // ...moved inside the kernel, not read and written by the extension.
     assert!(sandbox
         .extension
@@ -1143,8 +1162,14 @@ async fn with_the_log_tee_a_warm_invocation_ends_when_the_runtime_asks_for_its_n
     let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
     let dir_text = dir.display().to_string();
     let written = dir.with_extension("written");
-    let sandbox =
-        LambdaSandbox::start_with_env(Mode::Next, &[("_DASH0_LOG_TEE_DIR", &dir_text)]).await;
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
     let script = r#"
         source "$SHARED_SH"
         setup_log_tee

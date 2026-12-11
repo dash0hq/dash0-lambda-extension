@@ -1,10 +1,11 @@
 //! DASH0_NEXT live log tee.
 //!
-//! The extension creates three FIFOs before it registers, so they exist when
+//! The extension creates its FIFOs before it registers, so they exist when
 //! Lambda starts the runtime. The wrapper (`setup_log_tee` in `opt/shared.sh`)
-//! moves the runtime's log channels to free fds and points the runtime at the
-//! FIFOs instead, and writes the fds it moved the originals to into
-//! `runtime.pid`:
+//! copies the runtime's log channels to free fds and names them in
+//! `runtime.pid`; the extension opens those originals through `/proc` and
+//! answers `ok` on the `ack` FIFO. Only then does the wrapper point the runtime
+//! at the FIFOs and close its copies:
 //!
 //! | FIFO  | Replaces                    | Content                                  |
 //! |-------|-----------------------------|------------------------------------------|
@@ -19,11 +20,13 @@
 //! invocation the runtime proxy delivered last, as if the Telemetry API had
 //! sent them; the Telemetry receiver then skips its own `function` records.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
@@ -33,19 +36,21 @@ use crate::state::invocation_data::TelemetryLog;
 
 /// Frame header of `_LAMBDA_TELEMETRY_LOG_FD` records: type, length, µs timestamp.
 const FRAME_HEADER: usize = 16;
-/// Upper 16 bits of every frame type.
-const FRAME_MAGIC: u32 = 0xa55a_0000;
+/// The first two bytes of every frame (the upper 16 bits of its type).
+const FRAME_MAGIC: [u8; 2] = [0xa5, 0x5a];
 /// Bytes held per channel while the original is not open yet.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
 /// Longest line kept whole; a longer run without a newline (progress bars,
 /// binary output) is cut into records of this size. CloudWatch itself cuts
 /// lines at 256 KB.
 const MAX_LINE: usize = 256 * 1024;
-/// Larger frame lengths are corrupt; the bytes are kept as text instead.
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Larger frame lengths are corrupt; the bytes are kept as text instead. A
+/// corrupt length holds back the frames after it until this many bytes came.
+const MAX_FRAME: usize = MAX_LINE;
 
-/// The FIFOs `start` creates.
-const FIFOS: [&str; 3] = ["tl", "out", "err"];
+/// The FIFOs `start` creates: one per channel, and the one it answers the
+/// wrapper on.
+const FIFOS: [&str; 4] = ["tl", "out", "err", "ack"];
 
 #[derive(Clone, Copy)]
 enum Channel {
@@ -58,11 +63,7 @@ impl Channel {
     const ALL: [Channel; 3] = [Channel::TelemetryLogFd, Channel::Stdout, Channel::Stderr];
 
     fn fifo(self) -> &'static str {
-        match self {
-            Channel::TelemetryLogFd => "tl",
-            Channel::Stdout => "out",
-            Channel::Stderr => "err",
-        }
+        FIFOS[self.index()]
     }
 
     fn index(self) -> usize {
@@ -78,11 +79,10 @@ struct Target {
 
 static TARGETS: Lazy<[Mutex<Target>; 3]> = Lazy::new(Default::default);
 /// The runtime's original channels. Set once, then read without a lock.
-static ORIGINALS: [std::sync::OnceLock<File>; 3] = [
-    std::sync::OnceLock::new(),
-    std::sync::OnceLock::new(),
-    std::sync::OnceLock::new(),
-];
+static ORIGINALS: [OnceLock<File>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+/// The extension's end of the `ack` FIFO, kept open so that an answer
+/// written before the wrapper reads it stays in the FIFO.
+static ACK: OnceLock<File> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DROPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -119,14 +119,17 @@ pub async fn carries_function_logs(limit: Duration) -> bool {
 }
 
 /// Creates the FIFOs and starts the readers. Call before registering with the
-/// Extensions API. Does nothing when the tee is disabled, except removing a
-/// stale ready file, so the wrapper never redirects to a dead tee.
+/// Extensions API. Does nothing when the tee is disabled or no wrapper could
+/// use it, except removing a stale ready file, so the wrapper never redirects
+/// to a dead tee. Marks the tee ready only once every channel is drained.
 pub fn start() {
     let dir = crate::config::user::log_tee_dir();
     // /tmp survives a runtime reset, so files of an earlier extension may remain.
     let _ = std::fs::remove_file(dir.join("ready"));
     let _ = std::fs::remove_file(dir.join("runtime.pid"));
-    if !crate::config::user::is_log_tee_enabled() {
+    if !crate::config::user::is_log_tee_enabled()
+        || std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err()
+    {
         return;
     }
     if let Some(mb) = crate::config::user::function_memory_mb().filter(|&mb| mb < MIN_MEMORY_MB) {
@@ -137,35 +140,33 @@ pub fn start() {
             mb
         );
     }
-    match open_fifos(&dir) {
-        Ok(readers) => {
-            for (channel, reader) in readers {
-                std::thread::spawn(move || drain(channel, reader, store));
-            }
-            let watched = dir.clone();
-            std::thread::spawn(move || open_originals(&watched));
-            if let Err(e) = write_atomically(&dir.join("ready"), &std::process::id().to_string()) {
-                tracing::warn!(
-                    "[{}] Log tee off: cannot write the ready file: {}",
-                    crate::log_prefix(),
-                    e
-                );
-            }
+    let started = open_fifos(&dir).and_then(|(readers, ack)| {
+        for (channel, reader) in readers {
+            spawn_drain(channel, reader, store)?;
         }
-        Err(e) => tracing::warn!(
-            "[{}] Log tee off: cannot create the FIFOs in {}: {}",
+        let watched = dir.clone();
+        std::thread::Builder::new()
+            .name("tee-originals".into())
+            .spawn(move || open_originals(&watched, ack))?;
+        write_atomically(&dir.join("ready"), &std::process::id().to_string())
+    });
+    if let Err(e) = started {
+        tracing::warn!(
+            "[{}] Log tee off: cannot set it up in {}: {}",
             crate::log_prefix(),
             dir.display(),
             e
-        ),
+        );
     }
 }
 
-fn open_fifos(dir: &Path) -> std::io::Result<Vec<(Channel, File)>> {
+/// Creates the FIFOs, and opens them read-write: the open does not wait for a
+/// writer, and the reader never sees EOF when the runtime restarts.
+fn open_fifos(dir: &Path) -> std::io::Result<(Vec<(Channel, File)>, File)> {
     std::fs::create_dir_all(dir)?;
-    let mut readers = Vec::new();
-    for channel in Channel::ALL {
-        let path = dir.join(channel.fifo());
+    let mut files = Vec::new();
+    for name in FIFOS {
+        let path = dir.join(name);
         let _ = std::fs::remove_file(&path);
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -173,14 +174,10 @@ fn open_fifos(dir: &Path) -> std::io::Result<Vec<(Channel, File)>> {
         if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // Read-write: the open does not wait for a writer, and the reader never
-        // sees EOF when the runtime restarts.
-        readers.push((
-            channel,
-            OpenOptions::new().read(true).write(true).open(&path)?,
-        ));
+        files.push(OpenOptions::new().read(true).write(true).open(&path)?);
     }
-    Ok(readers)
+    let ack = files.pop().expect("the ack FIFO");
+    Ok((Channel::ALL.into_iter().zip(files).collect(), ack))
 }
 
 fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
@@ -189,7 +186,7 @@ fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Where the wrapper moved the runtime's original channels, from its
+/// Where the wrapper copied the runtime's original channels, from its
 /// `runtime.pid`: "<pid> <stdout fd> <stderr fd> [<log fd>]".
 struct Originals {
     pid: String,
@@ -210,8 +207,11 @@ fn parse_originals(text: &str) -> Option<Originals> {
 }
 
 /// Waits for the wrapper's PID file, then opens the runtime's original
-/// channels through `/proc/<pid>/fd` and forwards what was held so far.
-fn open_originals(dir: &Path) {
+/// channels through `/proc/<pid>/fd` and answers the wrapper on `ack`: `ok`
+/// once it holds them all, so the wrapper redirects the runtime and closes
+/// its copies, else `fail`, so the runtime keeps its channels.
+fn open_originals(dir: &Path, ack: File) {
+    let ack = ACK.get_or_init(|| ack);
     let pid_file = dir.join("runtime.pid");
     let started = Instant::now();
     let originals = loop {
@@ -229,7 +229,7 @@ fn open_originals(dir: &Path) {
         };
         std::thread::sleep(Duration::from_millis(pause));
     };
-    ACTIVE.store(true, Ordering::Relaxed);
+    let mut opened = Vec::new();
     for channel in Channel::ALL {
         // No log fd on runtimes without one (provided.*): nothing writes that FIFO.
         let Some(fd) = originals.fds[channel.index()] else {
@@ -237,32 +237,47 @@ fn open_originals(dir: &Path) {
         };
         let path: PathBuf = format!("/proc/{}/fd/{fd}", originals.pid).into();
         match OpenOptions::new().write(true).open(&path) {
-            Ok(mut file) => {
-                let mut target = TARGETS[channel.index()].lock();
-                let pending = std::mem::take(&mut target.pending);
-                if let Err(e) = file.write_all(&pending) {
-                    forward_failed(channel, e);
-                }
-                // splice gives every write its own slot of the original
-                // pipe, and a default pipe has 16: without room, a lagging
-                // reader blocks the function after 16 lines. Fails harmlessly
-                // when the original is not a pipe.
-                // SAFETY: fcntl on an fd this File owns.
-                unsafe {
-                    let fd = file.as_raw_fd();
-                    if libc::fcntl(fd, libc::F_GETPIPE_SZ) < PIPE_SIZE {
-                        libc::fcntl(fd, libc::F_SETPIPE_SZ, PIPE_SIZE);
-                    }
-                }
-                let _ = ORIGINALS[channel.index()].set(file);
+            Ok(file) => opened.push((channel, file)),
+            Err(e) => {
+                tracing::error!(
+                    "[{}] Log tee off: cannot open the runtime's original {}: {}",
+                    crate::log_prefix(),
+                    channel.fifo(),
+                    e
+                );
+                return answer(ack, "fail");
             }
-            Err(e) => tracing::error!(
-                "[{}] Log tee cannot open the runtime's original {}: {}",
-                crate::log_prefix(),
-                channel.fifo(),
-                e
-            ),
         }
+    }
+    for (channel, mut file) in opened {
+        let mut target = TARGETS[channel.index()].lock();
+        let pending = std::mem::take(&mut target.pending);
+        if let Err(e) = file.write_all(&pending) {
+            forward_failed(channel, pending.len(), e);
+        }
+        // splice gives every write its own slot of the original pipe, and a
+        // default pipe has 16: without room, a lagging reader blocks the
+        // function after 16 lines.
+        // SAFETY: fcntl on an fd this File owns.
+        unsafe {
+            let fd = file.as_raw_fd();
+            if libc::fcntl(fd, libc::F_GETPIPE_SZ) < PIPE_SIZE {
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, PIPE_SIZE);
+            }
+        }
+        let _ = ORIGINALS[channel.index()].set(file);
+    }
+    ACTIVE.store(true, Ordering::Relaxed);
+    answer(ack, "ok");
+}
+
+fn answer(mut ack: &File, answer: &str) {
+    if let Err(e) = ack.write_all(format!("{answer}\n").as_bytes()) {
+        tracing::error!(
+            "[{}] Log tee cannot answer the wrapper: {}",
+            crate::log_prefix(),
+            e
+        );
     }
 }
 
@@ -287,12 +302,23 @@ static SETTLED: Mutex<[u64; 3]> = parking_lot::const_mutex([0; 3]);
 static SETTLED_CHANGED: Condvar = Condvar::new();
 /// Bytes each channel put into its copy pipe so far.
 static COPIED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-/// Where in each copy stream the current invocation changed: (offset, id).
-type Segments = Mutex<std::collections::VecDeque<(u64, Option<String>)>>;
+
+/// What changes at an offset of a copy stream.
+enum Mark {
+    /// The invocation the following bytes belong to.
+    Invocation(Option<String>),
+    /// When the following bytes were copied, in µs since the epoch.
+    Time(u64),
+    /// Copies were dropped here: what came before does not continue.
+    Gap,
+}
+
+/// The marks of each copy stream, by offset.
+type Segments = Mutex<VecDeque<(u64, Mark)>>;
 static SEGMENTS: [Segments; 3] = [
-    parking_lot::const_mutex(std::collections::VecDeque::new()),
-    parking_lot::const_mutex(std::collections::VecDeque::new()),
-    parking_lot::const_mutex(std::collections::VecDeque::new()),
+    parking_lot::const_mutex(VecDeque::new()),
+    parking_lot::const_mutex(VecDeque::new()),
+    parking_lot::const_mutex(VecDeque::new()),
 ];
 
 /// Bytes each parser consumed, and the barrier waiting for it to reach a
@@ -318,6 +344,7 @@ static PROGRESS: [Mutex<Progress>; 3] = [
 
 /// Waits until every byte the runtime wrote before this call is parsed and
 /// stored as a function log, or `limit` passes. Returns whether it settled.
+/// Bytes written after the call, and copies the tee dropped, are not waited for.
 ///
 /// The runtime proxy calls this once the runtime asked for its next event:
 /// all of the finished invocation's writes are in the FIFOs by then.
@@ -350,6 +377,26 @@ fn mark_settled(channel: Channel, barrier: u64) {
     SETTLED_CHANGED.notify_all();
 }
 
+/// Creates one channel's copy and wake-up pipes and starts its drain and
+/// parser threads. Returns an error, and starts nothing that reads the FIFO,
+/// unless all of them came up.
+fn spawn_drain(
+    channel: Channel,
+    reader: File,
+    store: fn(Vec<TelemetryLog>),
+) -> std::io::Result<()> {
+    let copy = copy_pipe()?;
+    let wake = wake_pipe()?;
+    std::thread::Builder::new()
+        .name(format!("tee-parse-{}", channel.fifo()))
+        .spawn(move || parse_copies(channel, copy[0], store))?;
+    std::thread::Builder::new()
+        .name(format!("tee-drain-{}", channel.fifo()))
+        .spawn(move || drain(channel, reader, copy[1], wake[0]))?;
+    WAKE[channel.index()].store(wake[1], Ordering::SeqCst);
+    Ok(())
+}
+
 /// Reads one FIFO until the extension exits. Never stops while it can read.
 ///
 /// This thread only moves bytes: once the original channel is open, `tee(2)`
@@ -357,22 +404,13 @@ fn mark_settled(channel: Channel, barrier: u64) {
 /// original, both inside the kernel. It takes no lock and allocates nothing
 /// on that path. When the parser's pipe is full the copy is dropped and
 /// counted, never the forwarded bytes. Where the kernel refuses `splice`, or
-/// before the original is open, it reads and writes instead.
+/// before the original is open, it reads and writes instead. After any other
+/// error it only forwards, with blocking reads and writes.
 ///
 /// It waits on the FIFO and on a wake-up pipe. A wake-up from `settle` makes
-/// it empty the FIFO, then tell the parser which copied offset settles.
-/// `store` takes the parsed records (`store` below, outside tests).
-fn drain(channel: Channel, reader: File, store: fn(Vec<TelemetryLog>)) {
-    let copy = match copy_pipe() {
-        Ok(copy) => copy,
-        Err(e) => return drain_stopped(channel, e),
-    };
-    std::thread::spawn(move || parse_copies(channel, copy[0], store));
-    let wake = match wake_pipe() {
-        Ok(wake) => wake,
-        Err(e) => return drain_stopped(channel, e),
-    };
-    WAKE[channel.index()].store(wake[1], Ordering::SeqCst);
+/// it note how many bytes the FIFO holds, and once it moved them, tell the
+/// parser which copied offset settles.
+fn drain(channel: Channel, reader: File, copy: i32, wake: i32) {
     let fifo = reader.as_raw_fd();
     // SAFETY: the reader's fd stays open for the life of this thread.
     let size = unsafe {
@@ -389,49 +427,18 @@ fn drain(channel: Channel, reader: File, store: fn(Vec<TelemetryLog>)) {
     let mut tee = Tee {
         channel,
         fifo,
-        copy: copy[1],
+        copy,
         buf: vec![0u8; CHUNK],
         zero_copy: true,
         seq: u64::MAX,
+        copied_at: 0,
+        consumed: 0,
+        asked: 0,
+        settle_at: None,
     };
-    loop {
-        let mut fds = [
-            libc::pollfd {
-                fd: fifo,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake[0],
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: fds is a valid array of two pollfd.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return drain_stopped(channel, e);
-        }
-        let barrier = (fds[1].revents != 0).then(|| {
-            let mut sink = [0u8; 64];
-            // SAFETY: wake[0] is a non-blocking pipe read end; sink is writable.
-            while unsafe { libc::read(wake[0], sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-            REQUESTED.load(Ordering::SeqCst)
-        });
-        loop {
-            match tee.step() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => return drain_stopped(channel, e),
-            }
-        }
-        if let Some(barrier) = barrier {
-            request_settle(channel, barrier);
-        }
-    }
+    let e = tee.run(wake);
+    drain_stopped(channel, e);
+    tee.forward_forever();
 }
 
 /// The drain thread's state for one FIFO.
@@ -444,26 +451,117 @@ struct Tee {
     zero_copy: bool,
     /// The invocation sequence number the copies were last tagged with.
     seq: u64,
+    /// When the copies were last timed, in µs since the epoch.
+    copied_at: u64,
+    /// Bytes taken out of the FIFO so far.
+    consumed: u64,
+    /// The latest barrier `settle` asked for that this thread has seen.
+    asked: u64,
+    /// The barrier to settle, once `consumed` reaches the offset.
+    settle_at: Option<(u64, u64)>,
 }
 
 impl Tee {
+    /// Moves bytes until an error it cannot recover from.
+    fn run(&mut self, wake: i32) -> std::io::Error {
+        loop {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.fifo,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: fds is a valid array of two pollfd.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return e;
+            }
+            if fds[1].revents != 0 {
+                let mut sink = [0u8; 64];
+                // SAFETY: wake is a non-blocking pipe read end; sink is writable.
+                while unsafe { libc::read(wake, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+            }
+            loop {
+                self.note_settle_request();
+                let more = match self.step() {
+                    Ok(more) => more,
+                    Err(e) => return e,
+                };
+                if let Some((barrier, at)) = self.settle_at {
+                    if self.consumed >= at {
+                        request_settle(self.channel, barrier);
+                        self.settle_at = None;
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A barrier `settle` asked for covers the bytes in the FIFO now, not
+    /// those written later: with a writer that never pauses, the FIFO is
+    /// never empty.
+    fn note_settle_request(&mut self) {
+        let requested = REQUESTED.load(Ordering::SeqCst);
+        if requested > self.asked {
+            self.asked = requested;
+            self.settle_at = Some((requested, self.consumed + fifo_len(self.fifo) as u64));
+        }
+    }
+
     /// Moves one chunk. Returns false once the FIFO is empty.
     fn step(&mut self) -> std::io::Result<bool> {
-        self.note_invocation();
+        self.note_marks();
         match ORIGINALS[self.channel.index()].get() {
             Some(original) if self.zero_copy => self.tee_and_splice(original.as_raw_fd()),
             _ => self.read_and_copy(),
         }
     }
 
-    /// Records where the copies of a new invocation start.
-    fn note_invocation(&mut self) {
+    /// Records where the copies of a new invocation start, and when the
+    /// next bytes were copied (to the millisecond).
+    fn note_marks(&mut self) {
         let seq = crate::state::invocation_data::CURRENT_INVOCATION_SEQ.load(Ordering::SeqCst);
-        if seq != self.seq {
+        let now = micros_now();
+        let new_invocation = seq != self.seq;
+        let new_time = now >= self.copied_at + 1000;
+        if !new_invocation && !new_time {
+            return;
+        }
+        let id = new_invocation.then(crate::state::invocation_data::get_current_invocation_id);
+        let at = COPIED[self.channel.index()].load(Ordering::SeqCst);
+        let mut segments = SEGMENTS[self.channel.index()].lock();
+        if let Some(id) = id {
             self.seq = seq;
-            let id = crate::state::invocation_data::get_current_invocation_id();
-            let at = COPIED[self.channel.index()].load(Ordering::SeqCst);
-            SEGMENTS[self.channel.index()].lock().push_back((at, id));
+            segments.push_back((at, Mark::Invocation(id)));
+        }
+        if new_time {
+            self.copied_at = now;
+            segments.push_back((at, Mark::Time(now)));
+        }
+    }
+
+    /// Counts copies that were dropped, and marks the gap they leave.
+    fn dropped(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        dropped_copy(bytes);
+        let at = COPIED[self.channel.index()].load(Ordering::SeqCst);
+        let mut segments = SEGMENTS[self.channel.index()].lock();
+        if !matches!(segments.back(), Some((last, Mark::Gap)) if *last == at) {
+            segments.push_back((at, Mark::Gap));
         }
     }
 
@@ -509,20 +607,23 @@ impl Tee {
             };
             if n > 0 {
                 moved += n as usize;
+                self.consumed += n as u64;
                 continue;
+            }
+            if n == 0 {
+                break;
             }
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
-                _ if n == 0 => break,
                 Some(libc::EAGAIN) if copied == 0 => {
                     if moved == 0 {
-                        wait_writable(original);
+                        wait_writable(original)?;
                     }
                     break;
                 }
                 // The FIFO is non-blocking, which makes splice non-blocking
                 // too: the original is full for now, so wait for room.
-                Some(libc::EAGAIN) => wait_writable(original),
+                Some(libc::EAGAIN) => wait_writable(original)?,
                 _ => {
                     // The rest is copied already; forward it by hand.
                     self.fall_back("splice");
@@ -532,7 +633,7 @@ impl Tee {
             }
         }
         if copied == 0 {
-            dropped_copy(moved);
+            self.dropped(moved);
         }
         Ok(true)
     }
@@ -583,7 +684,7 @@ impl Tee {
             }
         }
         COPIED[self.channel.index()].fetch_add(written as u64, Ordering::SeqCst);
-        dropped_copy(n - written);
+        self.dropped(n - written);
         Ok(true)
     }
 
@@ -594,6 +695,7 @@ impl Tee {
             // SAFETY: fifo is open; buf has room for len bytes.
             let n = unsafe { libc::read(self.fifo, self.buf.as_mut_ptr().cast(), len) };
             if n >= 0 {
+                self.consumed += n as u64;
                 return Ok(n as usize);
             }
             let e = std::io::Error::last_os_error();
@@ -604,16 +706,51 @@ impl Tee {
             }
         }
     }
+
+    /// The last resort after an error: keep the runtime's writes flowing to
+    /// the original channel, without copies, with blocking reads.
+    fn forward_forever(&mut self) -> ! {
+        // SAFETY: fcntl on the FIFO this thread reads.
+        unsafe {
+            let flags = libc::fcntl(self.fifo, libc::F_GETFL);
+            libc::fcntl(self.fifo, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+        loop {
+            // SAFETY: fifo is open; buf is writable.
+            let n = unsafe { libc::read(self.fifo, self.buf.as_mut_ptr().cast(), self.buf.len()) };
+            if n > 0 {
+                forward(self.channel, &self.buf[..n as usize]);
+            } else if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
-fn wait_writable(fd: i32) {
+fn micros_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+fn wait_writable(fd: i32) -> std::io::Result<()> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLOUT,
         revents: 0,
     };
-    // SAFETY: pfd is one valid pollfd. EINTR just retries the splice.
-    unsafe { libc::poll(&mut pfd, 1, -1) };
+    loop {
+        // SAFETY: pfd is one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, -1) } >= 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 fn fifo_len(fd: i32) -> libc::c_int {
@@ -624,7 +761,7 @@ fn fifo_len(fd: i32) -> libc::c_int {
 }
 
 fn dropped_copy(bytes: usize) {
-    if bytes > 0 && DROPPED_COPY_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
+    if DROPPED_COPY_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
         tracing::warn!(
             "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
             crate::log_prefix()
@@ -632,8 +769,8 @@ fn dropped_copy(bytes: usize) {
     }
 }
 
-/// The FIFO is empty: the barrier settles once the parser consumed every
-/// byte copied so far.
+/// The bytes the barrier covers are out of the FIFO: it settles once the
+/// parser consumed every byte copied so far.
 fn request_settle(channel: Channel, barrier: u64) {
     let target = COPIED[channel.index()].load(Ordering::SeqCst);
     let mut progress = PROGRESS[channel.index()].lock();
@@ -678,9 +815,13 @@ fn parse_copies(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) {
     loop {
         // SAFETY: copies is a blocking pipe read end; buf is writable.
         let n = unsafe { libc::read(copies, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
+        if n == 0 {
+            let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "copy pipe closed");
+            return drain_stopped(channel, e);
+        }
+        if n < 0 {
             let e = std::io::Error::last_os_error();
-            if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
+            if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return drain_stopped(channel, e);
@@ -689,18 +830,24 @@ fn parse_copies(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) {
         let mut start = 0;
         while start < n {
             let mut end = n;
+            let mut records = Vec::new();
             {
                 let mut segments = SEGMENTS[index].lock();
                 while let Some(&(at, _)) = segments.front() {
-                    if at <= offset + start as u64 {
-                        invocation_id = segments.pop_front().and_then(|(_, id)| id);
-                    } else {
+                    if at > offset + start as u64 {
                         end = end.min((at - offset) as usize);
                         break;
                     }
+                    match segments.pop_front().map(|(_, mark)| mark) {
+                        Some(Mark::Invocation(id)) => invocation_id = id,
+                        Some(Mark::Time(micros)) => parser.copied_at = micros,
+                        Some(Mark::Gap) => records.extend(parser.gap(channel, &invocation_id)),
+                        None => {}
+                    }
                 }
             }
-            store(parser.push(channel, &buf[start..end], invocation_id.clone()));
+            records.extend(parser.push(channel, &buf[start..end], invocation_id.clone()));
+            store(records);
             start = end;
         }
         offset += n as u64;
@@ -724,10 +871,10 @@ fn wake_pipe() -> std::io::Result<[i32; 2]> {
     Ok(fds)
 }
 
-/// A channel nobody reads can never settle; settle must not wait for it.
+/// A channel nobody parses can never settle; settle must not wait for it.
 fn drain_stopped(channel: Channel, e: std::io::Error) {
     tracing::error!(
-        "[{}] Log tee stopped reading {}: {}",
+        "[{}] Log tee stopped copying {}: {}",
         crate::log_prefix(),
         channel.fifo(),
         e
@@ -738,7 +885,7 @@ fn drain_stopped(channel: Channel, e: std::io::Error) {
 fn forward(channel: Channel, bytes: &[u8]) {
     let write = |mut file: &File| {
         if let Err(e) = file.write_all(bytes) {
-            forward_failed(channel, e);
+            forward_failed(channel, bytes.len(), e);
         }
     };
     if let Some(file) = ORIGINALS[channel.index()].get() {
@@ -759,8 +906,8 @@ fn forward(channel: Channel, bytes: &[u8]) {
     }
 }
 
-fn forward_failed(channel: Channel, e: std::io::Error) {
-    if DROPPED_BYTES.fetch_add(1, Ordering::Relaxed) == 0 {
+fn forward_failed(channel: Channel, bytes: usize, e: std::io::Error) {
+    if DROPPED_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
         tracing::error!(
             "[{}] Log tee cannot forward to the original {}: {}",
             crate::log_prefix(),
@@ -774,9 +921,11 @@ fn store(records: Vec<TelemetryLog>) {
     if records.is_empty() {
         return;
     }
+    // Admitted at the size the buffer accounts for them, which counts every
+    // record's overhead: a read of empty lines is mostly overhead.
     let bytes: usize = records
         .iter()
-        .map(|r| r.record.as_str().map_or(0, str::len))
+        .map(crate::state::invocation_entry::telemetry_log_size)
         .sum();
     if !crate::otlp::flusher::admit(bytes, "function logs") {
         return;
@@ -793,9 +942,33 @@ struct Parser {
     partial: Vec<u8>,
     /// Bytes of `partial` already searched for a newline.
     scanned: usize,
+    /// When the tee copied the bytes pushed next, in µs since the epoch; the
+    /// time of stdout and stderr lines. 0 for now.
+    copied_at: u64,
 }
 
 impl Parser {
+    /// Copies were dropped: the bytes held so far do not continue with the
+    /// next ones. A held line is stored as it is; part of a frame is dropped.
+    fn gap(&mut self, channel: Channel, invocation_id: &Option<String>) -> Vec<TelemetryLog> {
+        let mut records = Vec::new();
+        if !matches!(channel, Channel::TelemetryLogFd) && !self.partial.is_empty() {
+            let line = String::from_utf8_lossy(&self.partial);
+            records.push(function_log(
+                line.strip_suffix('\r').unwrap_or(&line),
+                self.line_time(),
+                invocation_id.clone(),
+            ));
+        }
+        self.partial.clear();
+        self.scanned = 0;
+        records
+    }
+
+    fn line_time(&self) -> Option<u64> {
+        (self.copied_at > 0).then_some(self.copied_at)
+    }
+
     fn push(
         &mut self,
         channel: Channel,
@@ -804,48 +977,67 @@ impl Parser {
     ) -> Vec<TelemetryLog> {
         self.partial.extend_from_slice(bytes);
         let mut records = Vec::new();
-        let mut record = |text: &str, micros| {
+        let line_time = self.line_time();
+        let mut record = |text: &str, micros: Option<u64>| {
             records.push(function_log(text, micros, invocation_id.clone()));
         };
         let mut start = 0;
         match channel {
-            Channel::TelemetryLogFd => {
-                while self.partial.len() - start >= FRAME_HEADER {
-                    let header = &self.partial[start..start + FRAME_HEADER];
-                    let frame_type = u32::from_be_bytes(header[0..4].try_into().unwrap());
-                    let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
-                    let micros = u64::from_be_bytes(header[8..16].try_into().unwrap());
-                    if frame_type & 0xffff_0000 != FRAME_MAGIC || len > MAX_FRAME {
-                        // Not a frame: keep the bytes as text rather than lose them.
-                        for chunk in self.partial[start..].chunks(MAX_LINE) {
-                            record(&String::from_utf8_lossy(chunk), None);
-                        }
-                        start = self.partial.len();
-                        break;
+            Channel::TelemetryLogFd => loop {
+                let rest = &self.partial[start..];
+                if rest.len() < 2 {
+                    if rest.first().is_some_and(|&b| b != FRAME_MAGIC[0]) {
+                        record(&String::from_utf8_lossy(rest), line_time);
+                        start += 1;
                     }
-                    if self.partial.len() - start < FRAME_HEADER + len {
-                        break;
-                    }
-                    let body = &self.partial[start + FRAME_HEADER..start + FRAME_HEADER + len];
-                    let text = String::from_utf8_lossy(body);
-                    record(text.strip_suffix('\n').unwrap_or(&text), Some(micros));
-                    start += FRAME_HEADER + len;
+                    break;
                 }
-            }
+                if rest[..2] == FRAME_MAGIC {
+                    if rest.len() < FRAME_HEADER {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+                    let micros = u64::from_be_bytes(rest[8..16].try_into().unwrap());
+                    if len <= MAX_FRAME {
+                        if rest.len() < FRAME_HEADER + len {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&rest[FRAME_HEADER..FRAME_HEADER + len]);
+                        record(text.strip_suffix('\n').unwrap_or(&text), Some(micros));
+                        start += FRAME_HEADER + len;
+                        continue;
+                    }
+                }
+                // Not a frame: text, or the rest of a frame whose start was
+                // dropped. Kept as text up to where the next frame may start.
+                let end = match rest[1..].windows(2).position(|w| w == FRAME_MAGIC) {
+                    Some(i) => i + 1,
+                    None if rest.last() == Some(&FRAME_MAGIC[0]) => rest.len() - 1,
+                    None => rest.len(),
+                };
+                let mut text = &rest[..end];
+                while !text.is_empty() {
+                    let cut = char_boundary(text, MAX_LINE);
+                    record(&String::from_utf8_lossy(&text[..cut]), line_time);
+                    text = &text[cut..];
+                }
+                start += end;
+            },
             Channel::Stdout | Channel::Stderr => {
                 let mut from = self.scanned;
                 while let Some(i) = self.partial[from..].iter().position(|&b| b == b'\n') {
                     let line = String::from_utf8_lossy(&self.partial[start..from + i]);
-                    record(line.strip_suffix('\r').unwrap_or(&line), None);
+                    record(line.strip_suffix('\r').unwrap_or(&line), line_time);
                     start = from + i + 1;
                     from = start;
                 }
                 while self.partial.len() - start >= MAX_LINE {
+                    let cut = char_boundary(&self.partial[start..], MAX_LINE);
                     record(
-                        &String::from_utf8_lossy(&self.partial[start..start + MAX_LINE]),
-                        None,
+                        &String::from_utf8_lossy(&self.partial[start..start + cut]),
+                        line_time,
                     );
-                    start += MAX_LINE;
+                    start += cut;
                 }
             }
         }
@@ -853,6 +1045,18 @@ impl Parser {
         self.scanned = self.partial.len();
         records
     }
+}
+
+/// Where to cut `bytes` into at most `max` bytes without splitting a UTF-8
+/// character: before the last character that starts at or below `max`.
+fn char_boundary(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    (max.saturating_sub(3)..=max)
+        .rev()
+        .find(|&i| i > 0 && bytes[i] & 0xc0 != 0x80)
+        .unwrap_or(max)
 }
 
 fn function_log(text: &str, micros: Option<u64>, invocation_id: Option<String>) -> TelemetryLog {
@@ -931,12 +1135,7 @@ mod tests {
             );
         }
         let dir = std::env::temp_dir().join(format!("dash0-settle-{}", std::process::id()));
-        for (channel, reader) in open_fifos(&dir).unwrap() {
-            std::thread::spawn(move || drain(channel, reader, slow_store));
-        }
-        while WAKE.iter().any(|w| w.load(Ordering::SeqCst) < 0) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        spawn_tee(&dir, slow_store);
         let mut stdout = OpenOptions::new()
             .write(true)
             .open(dir.join("out"))
@@ -1039,11 +1238,8 @@ mod tests {
 
     /// Starts the tee's readers on fresh FIFOs in `dir`.
     fn spawn_tee(dir: &Path, store: fn(Vec<TelemetryLog>)) {
-        for (channel, reader) in open_fifos(dir).unwrap() {
-            std::thread::spawn(move || drain(channel, reader, store));
-        }
-        while WAKE.iter().any(|w| w.load(Ordering::SeqCst) < 0) {
-            std::thread::sleep(Duration::from_millis(1));
+        for (channel, reader) in open_fifos(dir).unwrap().0 {
+            spawn_drain(channel, reader, store).unwrap();
         }
     }
 
@@ -1119,6 +1315,41 @@ mod tests {
             !dir.join("ready").exists(),
             "ready although the pipes failed"
         );
+    }
+
+    #[test]
+    fn the_tee_is_not_active_when_it_cannot_open_an_original_channel() {
+        if !alone() {
+            return run_alone(
+                "the_tee_is_not_active_when_it_cannot_open_an_original_channel",
+                &[],
+            );
+        }
+        // Arrange: stdout is a pipe, stderr a socket, which /proc cannot reopen.
+        let dir = crate::config::user::log_tee_dir();
+        let (_readers, ack) = open_fifos(&dir).unwrap();
+        let mut fds = [-1; 2];
+        // SAFETY: fds has room for two descriptors.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (_peer, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pid = std::process::id();
+        let runtime_pid = format!("{pid} {} {}", fds[1], socket.as_raw_fd());
+        std::fs::write(dir.join("runtime.pid"), runtime_pid).unwrap();
+        let mut answers = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("ack"))
+            .unwrap();
+
+        // Act
+        std::thread::spawn(move || open_originals(&dir, ack));
+        let mut answer = [0u8; 5];
+        std::io::Read::read_exact(&mut answers, &mut answer).unwrap();
+
+        // Assert: the wrapper keeps the runtime's channels; Telemetry keeps
+        // delivering function logs.
+        assert_eq!(&answer, b"fail\n");
+        assert!(!is_active());
     }
 
     #[test]
@@ -1267,6 +1498,7 @@ mod tests {
 
         // Act
         let mut records = parser.push(Channel::TelemetryLogFd, header, None);
+        records.extend(parser.gap(Channel::TelemetryLogFd, &None));
         records.extend(parser.push(Channel::TelemetryLogFd, &later, None));
 
         // Assert
