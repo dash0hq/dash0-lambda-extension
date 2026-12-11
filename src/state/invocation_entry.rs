@@ -523,7 +523,7 @@ pub async fn wait_until_finished(invocation_id: &str, limit: std::time::Duration
         let notified = FINISHED.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if get(invocation_id).is_some_and(|e| e.finished) {
+        if is_finished(invocation_id) {
             return true;
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -536,16 +536,14 @@ pub async fn wait_until_finished(invocation_id: &str, limit: std::time::Duration
 /// Marks them finalized, so each is returned once.
 pub fn take_finalizable() -> Vec<String> {
     let mut store = INVOCATION_STORE.lock();
-    let mut ready: Vec<String> = store
+    store
         .iter_mut()
         .filter(|(_, e)| e.finished && !e.finalized)
         .map(|(id, e)| {
             e.finalized = true;
             id.clone()
         })
-        .collect();
-    ready.sort();
-    ready
+        .collect()
 }
 
 pub fn remove(invocation_id: &str) -> Option<InvocationEntry> {
