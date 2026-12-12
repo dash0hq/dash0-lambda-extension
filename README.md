@@ -104,6 +104,8 @@ The extension layers are published to the following AWS regions:
 
 * `DASH0_DATASET` - When set, the extension adds a `Dash0-Dataset` header to all OTLP export requests, routing telemetry to the specified dataset in the Dash0 backend.
 
+* `SSL_CERT_FILE` / `SSL_CERT_DIR` - The CA certificates the extension trusts for its HTTPS connections (exports to Dash0 and the Secrets Manager token fetch). By default it reads only the system CA bundle file, such as `/etc/ssl/certs/ca-certificates.crt`, and does not scan the certificate directories. If you trust a custom CA, for example for a proxy in a container image, add it to the bundle with `update-ca-certificates` or `update-ca-trust`, or point `SSL_CERT_FILE` or `SSL_CERT_DIR` at it. When either variable is set, the extension uses only those locations.
+
 * `DASH0_XRAY_TRACES_ENABLED` - When set to `true`, the extension preserves the original X-Ray trace context instead of creating supplementary spans. Use this when AWS X-Ray active tracing is enabled on the Lambda function and X-Ray traces reach Dash0. Function logs then link to the Lambda function segment from X-Ray. Lambda records that segment only for sampled requests with active tracing; otherwise, for example with PassThrough tracing behind a traced API Gateway, logs link to the handler span. Default: `false`.
 
 The four `API_GATEWAY` variables below also apply to Application Load Balancer-triggered invocations; the names are kept for backwards compatibility.
