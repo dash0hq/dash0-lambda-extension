@@ -191,8 +191,10 @@ async fn fetch_secret_value(secret_arn: &str) -> Result<String, String> {
         .map_err(|e| format!("Failed to build request: {}", e))?;
 
     let https = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|e| format!("Failed to load native TLS root certificates: {}", e))?
+        .with_tls_config(
+            crate::util::tls::client_config()
+                .map_err(|e| format!("Failed to load native TLS root certificates: {}", e))?,
+        )
         .https_only()
         .enable_http1()
         .build();
