@@ -22,6 +22,27 @@ pub fn is_next() -> bool {
     }
 }
 
+/// Return true if the live log tee runs: DASH0_NEXT is on, log collection is
+/// on, and DASH0_DISABLE_LOG_TEE (the kill switch) is not set to a truthy value.
+pub fn is_log_tee_enabled() -> bool {
+    let disabled = match std::env::var("DASH0_DISABLE_LOG_TEE") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    };
+    is_next() && !disabled && !is_telemetry_log_collection_disabled()
+}
+
+/// Directory of the log tee's FIFOs and PID file. The wrapper reads the same
+/// variable; only tests change it.
+pub fn log_tee_dir() -> std::path::PathBuf {
+    std::env::var("_DASH0_LOG_TEE_DIR")
+        .unwrap_or_else(|_| "/tmp/dash0-log-tee".to_string())
+        .into()
+}
+
 pub fn is_auto_instrumented_disabled() -> bool {
     if std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err() {
         return true;
@@ -87,11 +108,15 @@ pub fn max_buffer_bytes() -> usize {
     {
         return kb * 1024;
     }
-    let function_mb = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+    let function_mb = function_memory_mb().unwrap_or(1024);
+    (function_mb * 1024 * 1024 / 10).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
+/// The function's configured memory in MB, from Lambda's environment.
+pub fn function_memory_mb() -> Option<usize> {
+    std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1024);
-    (function_mb * 1024 * 1024 / 10).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
 }
 
 pub fn request_retries() -> usize {

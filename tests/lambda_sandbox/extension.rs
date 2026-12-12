@@ -50,6 +50,11 @@ impl Extension {
         }
     }
 
+    /// The extension's process ID, for reading its CPU time and memory.
+    pub fn pid(&self) -> u32 {
+        self._process.id().expect("the extension exited")
+    }
+
     /// The extension's own log lines (stdout and stderr) that contain `text`.
     pub fn log_lines_containing(&self, text: &str) -> Vec<String> {
         self.output

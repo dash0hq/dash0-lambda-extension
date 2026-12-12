@@ -927,3 +927,411 @@ async fn error_runtime_done_repeated_after_cleanup_exports_one_handler_span(mode
         "one root span per invocation"
     );
 }
+
+/// The body of a log record, if it is a string.
+fn body_text(log: &opentelemetry_proto::tonic::logs::v1::LogRecord) -> Option<String> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    match log.body.as_ref()?.value.as_ref()? {
+        Value::StringValue(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// A runtime process that sources the wrapper's `opt/shared.sh` and runs
+/// `script` with stdin, stdout and stderr piped to the test. `dir` is the
+/// tee directory the extension was started with.
+fn spawn_tee_runtime(
+    script: &str,
+    dir: &std::path::Path,
+    env: &[(&str, &std::path::Path)],
+) -> tokio::process::Child {
+    let mut command = tokio::process::Command::new("bash");
+    command
+        .arg("-c")
+        .arg(script)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("_DASH0_LOG_TEE_DIR", dir)
+        .env(
+            "SHARED_SH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/opt/shared.sh"),
+        )
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    command.spawn().unwrap()
+}
+
+/// The types of the extension's Telemetry API subscription, once it made one.
+async fn subscribed_types(sandbox: &LambdaSandbox) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(s) = sandbox.lambda.telemetry_subscriptions().first() {
+            return serde_json::from_slice::<serde_json::Value>(&s.body).unwrap()["types"].clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no subscription");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn with_the_log_tee_running_telemetry_delivers_no_function_records() {
+    // Arrange: a function with the wrapper.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let env = [
+        ("_DASH0_LOG_TEE_DIR", dir_text.as_str()),
+        ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+    ];
+
+    // Act: as on Lambda, the runtime starts while the extension is still in
+    // its init phase, and the wrapper redirects its output through the tee.
+    let runtime = async {
+        while !dir.join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        spawn_tee_runtime(r#"source "$SHARED_SH"; setup_log_tee; sleep 5"#, &dir, &[])
+    };
+    let (sandbox, _runtime) =
+        tokio::join!(LambdaSandbox::start_with_env(Mode::Next, &env), runtime);
+    let types = subscribed_types(&sandbox).await;
+
+    // Assert: the tee carries the function's logs; Telemetry would send them twice.
+    assert_eq!(types, serde_json::json!(["platform"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn when_the_wrapper_does_not_start_the_log_tee_telemetry_still_delivers_function_records() {
+    // Arrange: a function with the wrapper configured, whose runtime never
+    // sets up the tee.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
+
+    // Act
+    let types = subscribed_types(&sandbox).await;
+
+    // Assert: after the wait, the logs come from Telemetry as without the tee.
+    assert_eq!(types, serde_json::json!(["platform", "function"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn log_tee_forwards_runtime_output_unchanged_and_exports_it_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Arrange: a runtime that runs the wrapper's setup_log_tee, as on Lambda,
+    // then writes one framed record and one line each to stdout and stderr.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
+    // Lambda's log channels are pipes; so are the test's.
+    let tl_original = dir.with_extension("tl-original");
+    let _ = std::fs::remove_file(&tl_original);
+    let status = std::process::Command::new("mkfifo")
+        .arg(&tl_original)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let script = r#"
+        exec 62<>"$TL_ORIGINAL"
+        export _LAMBDA_TELEMETRY_LOG_FD=62
+        source "$SHARED_SH"
+        setup_log_tee
+        read -r go
+        printf '\xa5\x5a\x00\x03\x00\x00\x00\x0b\x00\x06\x0a\x24\x18\x20\x22\x40framed line' >&$_LAMBDA_TELEMETRY_LOG_FD
+        echo "stdout line"
+        echo "stderr line" >&2
+        read -r done
+    "#;
+    let mut runtime = spawn_tee_runtime(script, &dir, &[("TL_ORIGINAL", &tl_original)]);
+    let mut original_tl = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tl_original)
+        .await
+        .unwrap();
+    let mut stdin = runtime.stdin.take().unwrap();
+    let mut original_stdout = runtime.stdout.take().unwrap();
+    let mut original_stderr = runtime.stderr.take().unwrap();
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    let event = sandbox.function.next().await;
+    stdin.write_all(b"go\n").await.unwrap();
+    let mut frame = [0u8; 16 + 11];
+    let mut stdout_line = [0u8; 12];
+    let mut stderr_line = [0u8; 12];
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        original_tl.read_exact(&mut frame).await.unwrap();
+        original_stdout.read_exact(&mut stdout_line).await.unwrap();
+        original_stderr.read_exact(&mut stderr_line).await.unwrap();
+    })
+    .await
+    .expect("the runtime's output did not reach its original channels");
+    sandbox.function.respond(&event.request_id, "{}").await;
+    // Lambda's own copy of the stdout line, which the tee already captured.
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            function_log(started.plus_ms(1), "stdout line"),
+            runtime_done_success("req-1", started.plus_ms(20), 20.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    stdin.write_all(b"done\n").await.unwrap();
+    let _ = runtime.wait().await;
+
+    // Assert: the original channels got the bytes unchanged.
+    assert_eq!(&stdout_line, b"stdout line\n");
+    assert_eq!(&stderr_line, b"stderr line\n");
+    assert!(frame.ends_with(b"framed line"), "one whole frame forwarded");
+    // ...moved inside the kernel, not read and written by the extension.
+    assert!(sandbox
+        .extension
+        .log_lines_containing("unsupported, reading and writing instead")
+        .is_empty());
+
+    // Assert: each line exported once, attributed to the invocation.
+    let logs = sandbox.dash0.logs();
+    for line in ["framed line", "stdout line", "stderr line"] {
+        let matching: Vec<_> = logs
+            .iter()
+            .filter(|l| body_text(l).as_deref() == Some(line))
+            .collect();
+        assert_eq!(matching.len(), 1, "{line:?} exported once");
+        assert_eq!(
+            attribute(&matching[0].attributes, "faas.invocation_id").as_deref(),
+            Some("req-1"),
+            "{line:?} belongs to req-1"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&tl_original);
+}
+
+/// Asks the runtime of the tee test to write `count` lines named `name` to
+/// stdout, and waits until it did.
+async fn write_lines(
+    stdin: &mut tokio::process::ChildStdin,
+    written: &std::path::Path,
+    name: &str,
+    count: usize,
+) {
+    use tokio::io::AsyncWriteExt;
+    let _ = std::fs::remove_file(written);
+    stdin
+        .write_all(format!("{name} {count}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !written.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the runtime did not write its lines");
+}
+
+#[tokio::test]
+async fn with_the_log_tee_a_warm_invocation_ends_when_the_runtime_asks_for_its_next_event() {
+    use tokio::io::AsyncReadExt;
+
+    // Arrange: a runtime behind the tee that, on each command, writes that
+    // many lines to stdout and then creates the `written` file.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let written = dir.with_extension("written");
+    let sandbox = LambdaSandbox::start_with_env(
+        Mode::Next,
+        &[
+            ("_DASH0_LOG_TEE_DIR", &dir_text),
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+        ],
+    )
+    .await;
+    let script = r#"
+        source "$SHARED_SH"
+        setup_log_tee
+        while read -r name count; do
+            for i in $(seq -w "$count"); do echo "$name line $i"; done
+            : > "$WRITTEN"
+        done
+    "#;
+    let mut runtime = spawn_tee_runtime(script, &dir, &[("WRITTEN", &written)]);
+    let mut stdin = runtime.stdin.take().unwrap();
+    let mut original_stdout = runtime.stdout.take().unwrap();
+    // The cold invocation ends through Telemetry, as before.
+    let cold = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&cold);
+    let event = sandbox.function.next().await;
+    write_lines(&mut stdin, &written, "cold", 1).await;
+    let mut cold_line = [0u8; 12];
+    original_stdout.read_exact(&mut cold_line).await.unwrap();
+    // Lambda keeps reading the function's stdout; so does this test.
+    tokio::spawn(
+        async move { tokio::io::copy(&mut original_stdout, &mut tokio::io::sink()).await },
+    );
+    sandbox.function.respond(&event.request_id, "{}").await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("req-1", started),
+            runtime_done_success("req-1", started.plus_ms(20), 20.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let warm = Invocation::new("req-2").with_trace_header(TRACE_HEADER);
+
+    // Act: the warm invocation writes 50 lines (fewer than the tee queues, so
+    // none is dropped) and answers. No Telemetry
+    // batch arrives; the runtime only asks for its next event.
+    let before = LambdaTime::now();
+    sandbox.lambda.invoke(&warm);
+    let event = sandbox.function.next().await;
+    write_lines(&mut stdin, &written, "warm", 50).await;
+    sandbox.function.respond(&event.request_id, "{}").await;
+    let after = LambdaTime::now();
+    let runtime_api = FakeFunction::new(sandbox.extension.port);
+    let _waiting_runtime = tokio::spawn(async move { runtime_api.next().await });
+    sandbox.lambda.wait_for_extension_to_finish().await;
+
+    // Assert: every line was exported with the invocation, before it ended.
+    let warm_lines: Vec<_> = sandbox
+        .dash0
+        .logs()
+        .into_iter()
+        .filter(|l| body_text(l).is_some_and(|b| b.starts_with("warm line ")))
+        .collect();
+    assert_eq!(warm_lines.len(), 50, "all lines exported before the end");
+    assert!(warm_lines
+        .iter()
+        .all(|l| attribute(&l.attributes, "faas.invocation_id").as_deref() == Some("req-2")));
+
+    // Assert: the root span uses the proxy's times, as Telemetry's never came.
+    let root = sandbox
+        .dash0
+        .spans_named(FUNCTION_NAME)
+        .into_iter()
+        .find(|s| attribute(&s.attributes, "faas.invocation_id").as_deref() == Some("req-2"))
+        .expect("the warm invocation's root span was exported");
+    assert!(before.unix_nanos() <= root.start_time_unix_nano);
+    assert!(root.start_time_unix_nano <= root.end_time_unix_nano);
+    assert!(root.end_time_unix_nano <= after.plus_ms(1).unix_nanos());
+
+    drop(stdin);
+    let _ = runtime.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&written);
+}
+
+#[tokio::test]
+async fn with_the_log_tee_the_last_lines_before_an_error_are_exported_with_the_failed_invocation() {
+    // Arrange: a runtime behind the tee that, on command, writes a burst of
+    // stack lines and an error line to stderr, as a crashing handler does.
+    let dir = std::env::temp_dir().join(format!("dash0-tee-{}", free_port()));
+    let dir_text = dir.display().to_string();
+    let written = dir.with_extension("written");
+    let env = [
+        ("_DASH0_LOG_TEE_DIR", dir_text.as_str()),
+        ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+    ];
+    let script = r#"
+        source "$SHARED_SH"
+        setup_log_tee
+        read -r go
+        seq -f "stack line %05g" 20000 >&2
+        echo "Error: boom" >&2
+        : > "$WRITTEN"
+        read -r done
+    "#;
+    let runtime = async {
+        while !dir.join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        spawn_tee_runtime(script, &dir, &[("WRITTEN", &written)])
+    };
+    let (sandbox, mut runtime) =
+        tokio::join!(LambdaSandbox::start_with_env(Mode::Next, &env), runtime);
+    let mut stdin = runtime.stdin.take().unwrap();
+    let mut original_stderr = runtime.stderr.take().unwrap();
+    // Lambda keeps reading the function's stderr; so does this test.
+    tokio::spawn(
+        async move { tokio::io::copy(&mut original_stderr, &mut tokio::io::sink()).await },
+    );
+    let invocation = Invocation::new("req-1").with_trace_header(TRACE_HEADER);
+
+    // Act: the handler fails right after its last lines, and the runtime asks
+    // for its next event; Lambda then reports the invocation done. The report
+    // comes at once, as when the tee's parser lags behind a full Telemetry
+    // batch.
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke(&invocation);
+    let event = sandbox.function.next().await;
+    write_lines_on(&mut stdin, &written).await;
+    sandbox
+        .function
+        .report_error(&event.request_id, "Error", r#"{"errorType":"Error"}"#)
+        .await;
+    let runtime_api = FakeFunction::new(sandbox.extension.port);
+    let _waiting_runtime = tokio::spawn(async move { runtime_api.next().await });
+    sandbox.lambda.wait_for_runtime_next_calls(2).await;
+    sandbox
+        .lambda
+        .send_telemetry_now(vec![
+            platform_start("req-1", started),
+            runtime_done_error("req-1", started.plus_ms(40), "Error"),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+
+    // Assert: every line was exported with the failed invocation by its end.
+    let logs = sandbox.dash0.logs();
+    let of_req_1 = |text: &str| {
+        logs.iter()
+            .filter(|l| body_text(l).is_some_and(|b| b.starts_with(text)))
+            .filter(|l| attribute(&l.attributes, "faas.invocation_id").as_deref() == Some("req-1"))
+            .count()
+    };
+    assert_eq!(of_req_1("Error: boom"), 1, "the error line");
+    assert_eq!(of_req_1("stack line "), 20000, "the stack lines");
+
+    drop(stdin);
+    let _ = runtime.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&written);
+}
+
+/// Tells the runtime of a tee test to go on, and waits until it created `written`.
+async fn write_lines_on(stdin: &mut tokio::process::ChildStdin, written: &std::path::Path) {
+    use tokio::io::AsyncWriteExt;
+    stdin.write_all(b"go\n").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !written.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the runtime did not write its lines");
+}
