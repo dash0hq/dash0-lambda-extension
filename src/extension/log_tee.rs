@@ -302,6 +302,8 @@ const PIPE_SIZE: i32 = 1024 * 1024;
 const MIN_MEMORY_MB: usize = 256;
 /// Most bytes moved per call.
 const CHUNK: usize = 256 * 1024;
+/// Bytes of function logs not exported: copies the parser dropped, and
+/// parsed lines the full buffer refused.
 static DROPPED_COPY_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Write end of each drain thread's wake-up pipe; -1 until the thread runs.
@@ -1052,6 +1054,12 @@ fn store(records: Vec<TelemetryLog>) {
         .map(crate::state::invocation_entry::telemetry_log_size)
         .sum();
     if !crate::otlp::flusher::admit(bytes, "function logs") {
+        // Lost like dropped copies, so `report_losses` tells Dash0.
+        let text: usize = records
+            .iter()
+            .map(|r| r.record.as_str().map_or(0, str::len))
+            .sum();
+        DROPPED_COPY_BYTES.fetch_add(text, Ordering::Relaxed);
         return;
     }
     crate::state::invocation_entry::store_telemetry_logs(records);
@@ -1789,6 +1797,37 @@ mod tests {
 
     fn string(value: &str) -> Option<opentelemetry_proto::tonic::common::v1::any_value::Value> {
         Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value.into()))
+    }
+
+    #[test]
+    fn lines_dropped_because_the_buffer_is_full_are_reported_with_their_bytes() {
+        if !alone() {
+            return run_alone(
+                "lines_dropped_because_the_buffer_is_full_are_reported_with_their_bytes",
+                &[("DASH0_MAX_BUFFER_SIZE", "1")],
+            );
+        }
+        // Arrange: a 1 KiB buffer, and a parsed 2000-byte line of req-1.
+        crate::state::invocation_data::store_current_invocation_id("req-1");
+        let line = format!("{}\n", "x".repeat(2000));
+        let records =
+            Parser::default().push(Channel::Stdout, line.as_bytes(), Some("req-1".into()));
+
+        // Act
+        store(records);
+        report_losses();
+
+        // Assert: the line is gone, and one WARN record names its bytes.
+        let records = exported_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].severity_text, "WARN");
+        assert_eq!(
+            attribute(
+                &records[0],
+                crate::otlp::attributes::DASH0_FAAS_LOG_DROPPED_BYTES
+            ),
+            Some(opentelemetry_proto::tonic::common::v1::any_value::Value::IntValue(2000))
+        );
     }
 
     #[test]
