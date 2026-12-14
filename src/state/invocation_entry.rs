@@ -165,15 +165,29 @@ impl InvocationEntry {
     }
 }
 
-/// Approximate encoded size of a telemetry log, used for buffer accounting
-/// and for splitting log exports into chunks.
+/// Approximate memory a telemetry log takes, used for buffer accounting and
+/// for splitting log exports into chunks (it exceeds the encoded size).
 pub fn telemetry_log_size(log: &TelemetryLog) -> usize {
     let record = match &log.record {
         serde_json::Value::String(s) => s.len(),
         other => other.to_string().len(),
     };
-    // timestamp, ids and per-record overhead
-    record + 128
+    // What the record takes in memory beyond its body: the struct, its
+    // strings, and allocator and vector slack. A flood of empty lines is
+    // nearly all of this, so counting less lets the buffer hold far more
+    // than DASH0_MAX_BUFFER_SIZE.
+    let strings = log.time.len()
+        + log.r#type.len()
+        + [&log.invocation_id, &log.trace_id, &log.span_id]
+            .iter()
+            .map(|s| s.as_ref().map_or(0, String::len))
+            .sum::<usize>()
+        + log
+            .custom_attributes
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>();
+    record + std::mem::size_of::<TelemetryLog>() + strings + 64
 }
 
 static INVOCATION_STORE: Lazy<Mutex<HashMap<String, InvocationEntry>>> =
@@ -484,6 +498,19 @@ pub fn mark_finished(invocation_id: &str, exported: bool) {
         } else if !entry.finished {
             entry.finished = true;
             entry.finalized = exported;
+        }
+    }
+    FINISHED.notify_waiters();
+}
+
+/// DASH0_NEXT: like `mark_finished(id, false)`, but only for an invocation
+/// still in the store. The proxy's end may come after Telemetry already
+/// finished, exported and deleted it; recreating it would export it twice.
+pub fn mark_existing_finished(invocation_id: &str) {
+    if let Some(entry) = INVOCATION_STORE.lock().get_mut(invocation_id) {
+        if !entry.finished {
+            entry.finished = true;
+            entry.finalized = false;
         }
     }
     FINISHED.notify_waiters();

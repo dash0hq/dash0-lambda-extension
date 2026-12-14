@@ -111,7 +111,8 @@ function createLambdas(
             const functionName = `${prefix}${runtimeName}-${scenario}-${traced}-invocation-end-${invocationEnd}-${label}`;
             const handler = overrides?.handler ?? `${scenario}.handler`;
             const code = overrides?.code ?? lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node'));
-            const memorySize = overrides?.memorySize ?? 128;
+            // DASH0_NEXT needs at least 256 MB (see README).
+            const memorySize = overrides?.memorySize ?? (next ? 256 : 128);
 
             // Python 3.14 + the dash0 distribution's import graph is slow enough that
             // Lambda's recovery init (phase=invoke) can't run to completion within the

@@ -48,9 +48,13 @@ pub fn admit(incoming: usize, signal: &str) -> bool {
     false
 }
 
+pub(super) fn invocation_running() -> bool {
+    INVOCATION_RUNNING.load(Ordering::Relaxed)
+}
+
 /// Call after buffering telemetry.
 pub fn stored() {
-    if INVOCATION_RUNNING.load(Ordering::Relaxed) && buffered_bytes() >= flush_threshold_bytes() {
+    if invocation_running() && buffered_bytes() >= flush_threshold_bytes() {
         WAKE.notify_one();
     }
 }
@@ -82,7 +86,7 @@ pub fn spawn() {
 async fn run() {
     let interval = Duration::from_millis(flush_interval_ms());
     loop {
-        if !INVOCATION_RUNNING.load(Ordering::Relaxed) || interval.is_zero() {
+        if !invocation_running() || interval.is_zero() {
             WAKE.notified().await;
         } else {
             let deadline = *LAST_FLUSH.lock() + interval;
@@ -91,7 +95,7 @@ async fn run() {
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
-        if !INVOCATION_RUNNING.load(Ordering::Relaxed) {
+        if !invocation_running() {
             continue;
         }
         let interval_due = !interval.is_zero() && *LAST_FLUSH.lock() + interval <= Instant::now();

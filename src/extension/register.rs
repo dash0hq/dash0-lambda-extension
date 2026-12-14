@@ -184,20 +184,27 @@ pub async fn register() {
     }
 }
 
+/// How long the subscription waits for the wrapper to start the log tee.
+const TEE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub async fn register_telemetry() {
     let uri = make_uri("/2022-07-01/telemetry");
     let destination = format!(
         "http://sandbox.localdomain:{}/v1/telemetry",
         endpoints::extension_port()
     );
-    let types = {
-        let log_level = crate::config::extension_log_level().to_lowercase();
-        if matches!(log_level.as_str(), "warn" | "error") {
-            r#""platform","function","extension""#
-        } else {
-            r#""platform","function""#
-        }
-    };
+    // With the tee carrying the runtime's output, Lambda would deliver every
+    // line twice; the second copy costs the function CPU and is dropped.
+    let function = !crate::extension::log_tee::carries_function_logs(TEE_WAIT).await;
+    let log_level = crate::config::extension_log_level().to_lowercase();
+    let mut types = vec![r#""platform""#];
+    if function {
+        types.push(r#""function""#);
+    }
+    if matches!(log_level.as_str(), "warn" | "error") {
+        types.push(r#""extension""#);
+    }
+    let types = types.join(",");
     let payload = format!(
         r#"{{"schemaVersion":"2022-07-01","destination":{{"protocol":"HTTP","URI":"{}"}},"types":[{}],"buffering":{{"timeoutMs":50}}}}"#,
         destination, types

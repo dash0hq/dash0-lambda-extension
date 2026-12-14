@@ -83,6 +83,10 @@ The extension layers are published to the following AWS regions:
 
   Within a flush, traces, OTLP logs, Lambda telemetry logs, and metrics are exported concurrently as separate OTLP requests, with up to four requests in flight. The flush waits for every export, including retries, to finish. Each stream still sends its chunks sequentially. Concurrent exports need more working memory than sequential exports; see the [export benchmarks](benchmarks/README.md#high-volume-export-hardening).
 
+  With `DASH0_NEXT`, the final flush can overlap one early flush if their combined estimated size fits within `DASH0_MAX_BUFFER_SIZE`. This allows up to eight requests in flight. The later batch can arrive first. The extension waits for both batches, including retries, before it finishes the invocation.
+
+  If the log tee is still parsing a burst when the final flush starts, parsing continues during export. The extension gives the parser up to one second from the start of the final flush, then sends any remaining parsed lines. That last send can add another network round trip. If the parser misses the deadline, the extension logs a warning and lines may arrive on a later invocation.
+
 * `DASH0_EXTENSION_LOG_LEVEL` - Log level for the extension itself. Valid values: `trace`, `debug`, `info`, `warn`, `error`. Default: `warn`.
 
 * `DASH0_DISTRO_DEBUG` - When set to true, additional logs related to tracing and auto-instrumentation will be emitted. Default: `false`.
@@ -100,7 +104,22 @@ The extension layers are published to the following AWS regions:
 
 * `DASH0_DISABLE_TELEMETRY_TRACES` - When set to `true`, disables both auto-instrumentation and any synthetic spans created by the extension (including error-path synthetic traces). Stronger than `DASH0_DISABLE_AUTO_INSTRUMENTATION`, which only disables auto-instrumentation while still emitting synthetic spans. Default: `false`.
 
-* `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans. The exported telemetry stays the same. Default: `false`.
+* `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it:
+  * tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans;
+  * captures function logs live through the wrapper (the log tee) instead of from the Lambda Telemetry API. The wrapper sends the runtime's stdout, stderr and log channel through the extension, which forwards every byte unchanged, so CloudWatch still receives all logs. Logs reach the extension within about a millisecond and are attributed to the invocation the runtime is handling. Functions without the wrapper keep using the Telemetry API.
+  * with the log tee, ends a successful warm invocation as soon as the runtime asks for its next event, instead of waiting for the Telemetry API's `platform.runtimeDone`. This cuts the time the extension adds after the handler returns by about 50 ms. The first invocation of an execution environment and failed invocations still wait for the Telemetry API.
+
+  `DASH0_NEXT` needs at least 256 MB of function memory. Lambda gives a function CPU in proportion to its memory, and at 128 MB the extension parsing logs competes with the handler: a function that logs 100 or more lines per invocation runs 20–35% longer than without `DASH0_NEXT`. Below 256 MB the extension logs a warning at startup and keeps working.
+
+  With the log tee, the function's output passes through the extension process. If the extension crashes or is killed, Lambda fails the invocation with `Extension.Crash`, and output the function writes after the crash is missing from CloudWatch. If the extension hangs without exiting, the function blocks once about 1 MiB of unread output has built up. Set `DASH0_DISABLE_LOG_TEE` if that risk is not acceptable.
+
+  The log tee exports each log line as one record of at most 1 MiB, the most Dash0 accepts. A longer line from the runtime's logger (`console.log`, Python `logging`, the Java `LambdaLogger`) keeps its first 1 MiB and its timestamp and drops the rest. Its record carries the line's full length in bytes as `dash0.faas.log_original_bytes`. A longer run of raw stdout or stderr without a newline is cut into records of 1 MiB. For comparison, Lambda splits lines into pieces of about 1 MB on their way to CloudWatch and drops the start of lines longer than about 4 MB.
+
+  When the extension falls behind and does not export some function logs, it exports a `WARN` record with the invocation that names how many bytes are missing (attribute `dash0.faas.log_dropped_bytes`). If the log tee stops copying a channel, the extension exports one `ERROR` record naming that channel (attribute `dash0.faas.log_channel`). The function logs from that channel stay out of Dash0 until Lambda recycles the execution environment. CloudWatch receives every byte in both cases.
+
+  Default: `false`.
+
+* `DASH0_DISABLE_LOG_TEE` - When set to `true` together with `DASH0_NEXT`, turns off the log tee and collects function logs from the Telemetry API as without `DASH0_NEXT`. Default: `false`.
 
 * `DASH0_DATASET` - When set, the extension adds a `Dash0-Dataset` header to all OTLP export requests, routing telemetry to the specified dataset in the Dash0 backend.
 

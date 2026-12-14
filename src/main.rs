@@ -128,6 +128,9 @@ async fn main() {
 
     // Initialize the extension and continually get next extension event.
     tokio::task::spawn(async {
+        // The FIFOs must exist before Lambda starts the runtime, which it does
+        // once every extension registered.
+        extension::log_tee::start();
         extension::register::register().await;
         extension::register::register_telemetry().await;
         // Lambda Application runtime will start once our extension is registered

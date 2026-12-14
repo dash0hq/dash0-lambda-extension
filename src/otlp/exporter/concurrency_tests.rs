@@ -5,6 +5,7 @@ use http_body_util::BodyExt;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use once_cell::sync::Lazy;
 use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics, ScopeMetrics};
@@ -650,6 +651,7 @@ async fn runtime_error_exports_finish_before_runtime_done_notification() {
     });
     for status in ["error", "timeout"] {
         invocation_entry::remove("export-test");
+        crate::otlp::flusher::invocation_started();
         seed();
         let background = tokio::spawn(flush_while_running());
         let mut held = Vec::new();
@@ -754,6 +756,158 @@ async fn runtime_error_exports_finish_before_runtime_done_notification() {
 }
 
 #[tokio::test]
+async fn final_batch_exports_all_signals_before_early_responses_but_waits_for_retries() {
+    if isolated("otlp::exporter::concurrency_tests::final_batch_exports_all_signals_before_early_responses_but_waits_for_retries") {
+        return;
+    }
+    let (mut requests, server) = receiver().await;
+    std::env::set_var("DASH0_NEXT", "true");
+    std::env::set_var("DASH0_REQUEST_RETRIES", "1");
+    for slow in ["child", "function-log", "sdk-log", "test.metric"] {
+        crate::otlp::flusher::invocation_started();
+        seed();
+        store_trace("handler", true);
+        let early = tokio::spawn(flush_while_running());
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(next_request(&mut requests).await);
+        }
+        let mut names: Vec<_> = held.iter().flat_map(labels).collect();
+        names.sort();
+        assert_eq!(names, ["child", "function-log", "sdk-log", "test.metric"]);
+
+        seed_sized("-final", 0);
+        crate::otlp::flusher::invocation_finished();
+        let mut end = tokio::spawn(flush(None));
+        // All four final requests must arrive while every early response is held.
+        let mut names = Vec::new();
+        for _ in 0..4 {
+            let request = next_request(&mut requests).await;
+            names.extend(labels(&request));
+            request.respond.send(200).unwrap();
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "child-final",
+                "function-log-final",
+                "handler",
+                "sdk-log-final",
+                "test.metric-final"
+            ]
+        );
+        let index = held.iter().position(|r| labels(r) == [slow]).unwrap();
+        let failed = held.swap_remove(index);
+        for request in held {
+            request.respond.send(200).unwrap();
+        }
+        failed.respond.send(503).unwrap();
+        let retry = next_request(&mut requests).await;
+        assert_eq!(retry.path, failed.path);
+        assert_eq!(retry.body, failed.body);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut end)
+            .await
+            .is_err());
+        retry.respond.send(200).unwrap();
+        end.await.unwrap();
+        early.await.unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn final_flush_drains_a_parser_that_missed_the_settle_deadline() {
+    if isolated("otlp::exporter::concurrency_tests::final_flush_drains_a_parser_that_missed_the_settle_deadline") {
+        return;
+    }
+    let (mut requests, server) = receiver().await;
+    std::env::set_var("DASH0_NEXT", "true");
+    invocation_data::store_current_invocation_id("export-test");
+    let release = crate::extension::log_tee::tests::stall_last_line();
+    crate::extension::log_tee::settle_and_report().await;
+    store_trace("handler", true);
+    let mut end = tokio::spawn(flush(None));
+    let handler = next_request(&mut requests).await;
+    assert_eq!(labels(&handler), ["handler"]);
+    handler.respond.send(200).unwrap();
+    release.send(()).unwrap();
+    let tail = tokio::select! {
+        r = next_request(&mut requests) => r,
+        _ = &mut end => panic!("finished without the parser's last line"),
+    };
+    assert_eq!(labels(&tail), ["last-line"]);
+    let exported = ExportLogsServiceRequest::decode(tail.body.as_slice()).unwrap();
+    let log = &exported.resource_logs[0].scope_logs[0].log_records[0];
+    assert!(log.attributes.iter().any(|attr| {
+        attr.key == "faas.invocation_id"
+            && attr.value.as_ref().and_then(|v| v.value.as_ref())
+                == Some(&Value::StringValue("export-test".into()))
+    }));
+    assert!(!end.is_finished());
+    tail.respond.send(200).unwrap();
+    end.await.unwrap();
+    assert!(requests.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_parser_cannot_hold_the_final_flush_indefinitely() {
+    if isolated("otlp::exporter::concurrency_tests::stalled_parser_cannot_hold_the_final_flush_indefinitely") {
+        return;
+    }
+    std::env::set_var("DASH0_NEXT", "true");
+    let release = crate::extension::log_tee::tests::stall_last_line();
+    crate::extension::log_tee::settle_and_report().await;
+    let mut end = tokio::spawn(flush(None));
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut end)
+        .await
+        .is_err());
+    tokio::time::timeout(Duration::from_secs(2), end)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn empty_and_over_budget_final_batches_wait_for_early_exports() {
+    if isolated("otlp::exporter::concurrency_tests::empty_and_over_budget_final_batches_wait_for_early_exports") {
+        return;
+    }
+    let (mut requests, server) = receiver().await;
+    std::env::set_var("DASH0_NEXT", "true");
+    std::env::set_var("DASH0_MAX_BUFFER_SIZE", "1");
+    for with_final in [false, true] {
+        crate::otlp::flusher::invocation_started();
+        store_trace(&format!("early{}", "x".repeat(600)), false);
+        let early = tokio::spawn(flush_while_running());
+        let held = next_request(&mut requests).await;
+        assert_eq!(labels(&held), ["early"]);
+        if with_final {
+            // Each batch fits in 1 KiB, but the two together do not.
+            store_trace(&format!("final{}", "x".repeat(600)), true);
+        }
+        crate::otlp::flusher::invocation_finished();
+        let mut end = tokio::spawn(flush(None));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut end)
+            .await
+            .is_err());
+        assert!(requests.try_recv().is_err());
+        held.respond.send(200).unwrap();
+        early.await.unwrap();
+        if with_final {
+            let request = next_request(&mut requests).await;
+            assert_eq!(labels(&request), ["final"]);
+            request.respond.send(200).unwrap();
+        }
+        end.await.unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn signals_export_concurrently_and_flush_waits() {
     if isolated("otlp::exporter::concurrency_tests::signals_export_concurrently_and_flush_waits") {
         return;
@@ -762,6 +916,7 @@ async fn signals_export_concurrently_and_flush_waits() {
     for early in [false, true] {
         seed();
         if early {
+            crate::otlp::flusher::invocation_started();
             store_trace("handler", true);
             std::env::set_var("DASH0_REQUEST_RETRIES", "1");
         }
