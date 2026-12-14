@@ -40,13 +40,14 @@ const FRAME_HEADER: usize = 16;
 const FRAME_MAGIC: [u8; 2] = [0xa5, 0x5a];
 /// Bytes held per channel while the original is not open yet.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
-/// Longest line kept whole; a longer run without a newline (progress bars,
-/// binary output) is cut into records of this size. CloudWatch itself cuts
-/// lines at 256 KB.
-const MAX_LINE: usize = 256 * 1024;
-/// Larger frame lengths are corrupt; the bytes are kept as text instead. A
-/// corrupt length holds back the frames after it until this many bytes came.
-const MAX_FRAME: usize = MAX_LINE;
+/// Longest record: Dash0 rejects longer log bodies. A longer frame keeps its
+/// first `MAX_LINE` bytes; a longer run without a newline on stdout or stderr
+/// (progress bars, binary output) is cut into records of this size. Lambda
+/// cuts lines at 1,046,502 bytes on its way to CloudWatch.
+const MAX_LINE: usize = crate::otlp::log_mutations::MAX_LOG_BODY_BYTES;
+/// How far a frame's timestamp may be from now for its header to be trusted
+/// with a length over `MAX_LINE`.
+const MAX_CLOCK_SKEW_MICROS: u64 = 3600 * 1_000_000;
 
 /// The FIFOs `start` creates: one per channel, and the one it answers the
 /// wrapper on.
@@ -1068,6 +1069,8 @@ struct Parser {
     /// When the tee copied the bytes pushed next, in µs since the epoch; the
     /// time of stdout and stderr lines. 0 for now.
     copied_at: u64,
+    /// Bytes still to drop of a frame cut at `MAX_LINE`.
+    skip: usize,
 }
 
 impl Parser {
@@ -1085,6 +1088,7 @@ impl Parser {
         }
         self.partial.clear();
         self.scanned = 0;
+        self.skip = 0;
         records
     }
 
@@ -1101,16 +1105,31 @@ impl Parser {
         self.partial.extend_from_slice(bytes);
         let mut records = Vec::new();
         let line_time = self.line_time();
-        let mut record = |text: &str, micros: Option<u64>| {
-            records.push(function_log(text, micros, invocation_id.clone()));
+        let mut record = |text: &str, micros: Option<u64>, original_len: Option<usize>| {
+            let mut log = function_log(text, micros, invocation_id.clone());
+            if let Some(len) = original_len {
+                log.custom_attributes.push((
+                    crate::otlp::attributes::DASH0_FAAS_LOG_ORIGINAL_BYTES.to_string(),
+                    len.to_string(),
+                ));
+            }
+            records.push(log);
         };
         let mut start = 0;
         match channel {
             Channel::TelemetryLogFd => loop {
+                if self.skip > 0 {
+                    let skipped = self.skip.min(self.partial.len() - start);
+                    self.skip -= skipped;
+                    start += skipped;
+                    if self.skip > 0 {
+                        break;
+                    }
+                }
                 let rest = &self.partial[start..];
                 if rest.len() < 2 {
                     if rest.first().is_some_and(|&b| b != FRAME_MAGIC[0]) {
-                        record(&String::from_utf8_lossy(rest), line_time);
+                        record(&String::from_utf8_lossy(rest), line_time, None);
                         start += 1;
                     }
                     break;
@@ -1119,15 +1138,33 @@ impl Parser {
                     if rest.len() < FRAME_HEADER {
                         break;
                     }
+                    let frame_type = u32::from_be_bytes(rest[..4].try_into().unwrap());
                     let len = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
                     let micros = u64::from_be_bytes(rest[8..16].try_into().unwrap());
-                    if len <= MAX_FRAME {
+                    if len <= MAX_LINE {
                         if rest.len() < FRAME_HEADER + len {
                             break;
                         }
                         let text = String::from_utf8_lossy(&rest[FRAME_HEADER..FRAME_HEADER + len]);
-                        record(text.strip_suffix('\n').unwrap_or(&text), Some(micros));
+                        record(text.strip_suffix('\n').unwrap_or(&text), Some(micros), None);
                         start += FRAME_HEADER + len;
+                        continue;
+                    }
+                    if trusted_header(frame_type, micros) {
+                        // One byte past MAX_LINE shows whether the cut splits a character.
+                        if rest.len() <= FRAME_HEADER + MAX_LINE {
+                            break;
+                        }
+                        let body = &rest[FRAME_HEADER..=FRAME_HEADER + MAX_LINE];
+                        let cut = char_boundary(body, MAX_LINE);
+                        record(
+                            &String::from_utf8_lossy(&body[..cut]),
+                            Some(micros),
+                            Some(len),
+                        );
+                        let held = rest.len().min(FRAME_HEADER + len);
+                        self.skip = FRAME_HEADER + len - held;
+                        start += held;
                         continue;
                     }
                 }
@@ -1141,7 +1178,7 @@ impl Parser {
                 let mut text = &rest[..end];
                 while !text.is_empty() {
                     let cut = char_boundary(text, MAX_LINE);
-                    record(&String::from_utf8_lossy(&text[..cut]), line_time);
+                    record(&String::from_utf8_lossy(&text[..cut]), line_time, None);
                     text = &text[cut..];
                 }
                 start += end;
@@ -1150,7 +1187,7 @@ impl Parser {
                 let mut from = self.scanned;
                 while let Some(i) = self.partial[from..].iter().position(|&b| b == b'\n') {
                     let line = String::from_utf8_lossy(&self.partial[start..from + i]);
-                    record(line.strip_suffix('\r').unwrap_or(&line), line_time);
+                    record(line.strip_suffix('\r').unwrap_or(&line), line_time, None);
                     start = from + i + 1;
                     from = start;
                 }
@@ -1159,6 +1196,7 @@ impl Parser {
                     record(
                         &String::from_utf8_lossy(&self.partial[start..start + cut]),
                         line_time,
+                        None,
                     );
                     start += cut;
                 }
@@ -1168,6 +1206,16 @@ impl Parser {
         self.scanned = self.partial.len();
         records
     }
+}
+
+/// Whether a frame header is real, so its length can be trusted even past
+/// `MAX_LINE`: a log frame type (format in the low two bits, level above
+/// them), and a timestamp close to now. A length read from the middle of a
+/// frame, after a dropped copy, fails this.
+fn trusted_header(frame_type: u32, micros: u64) -> bool {
+    let kind = frame_type & 0xffff;
+    let now = chrono::Utc::now().timestamp_micros() as u64;
+    kind <= 0x1f && kind & 0b11 >= 2 && micros.abs_diff(now) <= MAX_CLOCK_SKEW_MICROS
 }
 
 /// Where to cut `bytes` into at most `max` bytes without splitting a UTF-8
@@ -1277,9 +1325,9 @@ mod tests {
 
     #[test]
     fn a_long_run_without_newline_is_cut_into_capped_records_instead_of_held() {
-        // Arrange: 1 MiB of progress-bar output (carriage returns, no newline),
+        // Arrange: 4 MiB of progress-bar output (carriage returns, no newline),
         // written in 64 KiB reads.
-        let output = b"progress 42%\r".repeat(1024 * 1024 / 13 + 1);
+        let output = b"progress 42%\r".repeat(4 * MAX_LINE / 13 + 1);
         let mut parser = Parser::default();
 
         // Act
@@ -1327,6 +1375,65 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(texts(&records)[0].ends_with("rest"));
         assert!(parser.partial.is_empty());
+    }
+
+    fn now_micros() -> u64 {
+        chrono::Utc::now().timestamp_micros() as u64
+    }
+
+    #[test]
+    fn a_frame_over_1_mib_keeps_its_first_mib_and_timestamp_and_skips_the_rest() {
+        // Arrange: a 3 MiB frame, then a short one, read 256 KiB at a time.
+        // "¥Z" is c2 a5 5a: the body holds the frame magic, and 1 MiB falls
+        // inside a character.
+        let micros = now_micros();
+        let body = format!("{}\n", "¥Z".repeat(MAX_LINE));
+        let mut bytes = frame(0xa55a_0017, micros, &body);
+        bytes.extend(frame(0xa55a_0003, micros + 1, "after\n"));
+        let mut parser = Parser::default();
+        let mut most_held = 0;
+
+        // Act
+        let mut records = Vec::new();
+        for read in bytes.chunks(256 * 1024) {
+            records.extend(parser.push(Channel::TelemetryLogFd, read, None));
+            most_held = most_held.max(parser.partial.len());
+        }
+
+        // Assert
+        assert_eq!(records.len(), 2);
+        let kept = records[0].record.as_str().unwrap();
+        assert!(body.starts_with(kept));
+        assert!(kept.len() > MAX_LINE - 3 && kept.len() <= MAX_LINE);
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&records[0].time)
+                .unwrap()
+                .timestamp_micros() as u64,
+            micros
+        );
+        assert_eq!(
+            records[0].custom_attributes,
+            vec![(
+                crate::otlp::attributes::DASH0_FAAS_LOG_ORIGINAL_BYTES.to_string(),
+                body.len().to_string()
+            )]
+        );
+        assert_eq!(texts(&records[1..]), vec!["after"]);
+        assert!(most_held <= FRAME_HEADER + MAX_LINE + 256 * 1024);
+    }
+
+    #[test]
+    fn a_frame_of_exactly_1_mib_is_kept_whole() {
+        // Arrange
+        let body = "x".repeat(MAX_LINE);
+        let bytes = frame(0xa55a_0003, now_micros(), &body);
+
+        // Act
+        let records = Parser::default().push(Channel::TelemetryLogFd, &bytes, None);
+
+        // Assert
+        assert_eq!(texts(&records), vec![body.as_str()]);
+        assert!(records[0].custom_attributes.is_empty());
     }
 
     /// Set in a child process that runs one test by itself.

@@ -51,6 +51,9 @@ pub const DASH0_FAAS_X_AMZN_TRACE_ID: &str = "dash0.faas.x_amzn_trace_id";
 pub const DASH0_FAAS_LOG_CHANNEL: &str = "dash0.faas.log_channel";
 /// Bytes of function logs the log tee did not export during an invocation.
 pub const DASH0_FAAS_LOG_DROPPED_BYTES: &str = "dash0.faas.log_dropped_bytes";
+/// Length of a function log line the log tee cut to 1 MiB, in bytes. Only on
+/// cut records.
+pub const DASH0_FAAS_LOG_ORIGINAL_BYTES: &str = "dash0.faas.log_original_bytes";
 
 // Dash0 trigger chain attributes
 pub const DASH0_TRIGGER_CHAIN_DEPTH: &str = "dash0.trigger.chain.depth";
