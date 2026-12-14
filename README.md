@@ -107,7 +107,9 @@ The extension layers are published to the following AWS regions:
 
   `DASH0_NEXT` needs at least 256 MB of function memory. Lambda gives a function CPU in proportion to its memory, and at 128 MB the extension parsing logs competes with the handler: a function that logs 100 or more lines per invocation runs 20–35% longer than without `DASH0_NEXT`. Below 256 MB the extension logs a warning at startup and keeps working.
 
-  With the log tee, the function's output passes through the extension process: if the extension crashes or is killed, the function blocks once about 1 MiB of unread output has built up. Set `DASH0_DISABLE_LOG_TEE` if that risk is not acceptable.
+  With the log tee, the function's output passes through the extension process. If the extension crashes or is killed, Lambda fails the invocation with `Extension.Crash`, and output the function writes after the crash is missing from CloudWatch. If the extension hangs without exiting, the function blocks once about 1 MiB of unread output has built up. Set `DASH0_DISABLE_LOG_TEE` if that risk is not acceptable.
+
+  The log tee exports each log line as one record of at most 1 MiB, the most Dash0 accepts. A longer line from the runtime's logger (`console.log`, Python `logging`, the Java `LambdaLogger`) keeps its first 1 MiB and its timestamp and drops the rest. Its record carries the line's full length in bytes as `dash0.faas.log_original_bytes`. A longer run of raw stdout or stderr without a newline is cut into records of 1 MiB. For comparison, Lambda splits lines into pieces of about 1 MB on their way to CloudWatch and drops the start of lines longer than about 4 MB.
 
   When the extension falls behind and does not export some function logs, it exports a `WARN` record with the invocation that names how many bytes are missing (attribute `dash0.faas.log_dropped_bytes`). If the log tee stops copying a channel, the extension exports one `ERROR` record naming that channel (attribute `dash0.faas.log_channel`). The function logs from that channel stay out of Dash0 until Lambda recycles the execution environment. CloudWatch receives every byte in both cases.
 
