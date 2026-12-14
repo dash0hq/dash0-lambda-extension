@@ -6,16 +6,17 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use http_body_util::Full;
 use hyper::{header, Request, Uri};
-use once_cell::sync::Lazy;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use prost::Message;
+use tokio::sync::Mutex;
 
 use crate::config::{get_dash0_dataset, request_retries, request_timeout_ms};
+use crate::extension::log_tee::PendingLogs;
 use crate::otlp::log_mutations::map_logs_to_otlp;
 use crate::otlp::resources::get_resources_attributes;
 use crate::route::{ReqBody, HTTPS_CLIENT};
 use crate::state::invocation_data::{
-    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace,
+    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace, TelemetryLog,
 };
 use crate::state::invocation_entry::telemetry_log_size;
 use crate::util::parsers::parse_otlp_endpoint;
@@ -26,23 +27,41 @@ use crate::util::parsers::parse_otlp_endpoint;
 /// one chunk at a time; an individual oversized item is not split.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-/// Serializes flushes, so a flush at invocation end waits for an early flush
-/// that is still sending.
-static FLUSH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Always acquire FLUSH before EARLY. The background worker releases FLUSH
+/// once it owns its batch, but holds EARLY through the last HTTP retry.
+/// The size is meaningful only while EARLY is held by that worker.
+static FLUSH: Mutex<usize> = Mutex::const_new(0);
+static EARLY: Mutex<()> = Mutex::const_new(());
+/// Only one chunk at a time needs scratch space for decoding and compression.
+static ENCODE: Mutex<()> = Mutex::const_new(());
 
-/// Wait for any earlier flush, then export all signals concurrently. Each
-/// stream still sends its chunks sequentially to bound in-flight requests.
 pub async fn flush(exclude_invocation_id: Option<&str>) {
-    let _guard = FLUSH_LOCK.lock().await;
+    let early_bytes = FLUSH.lock().await;
+    // Preserve serialization for legacy and invocation-start flushes. Under
+    // pressure wait rather than encoding two batches beyond the buffer budget.
+    if !crate::config::is_next() || exclude_invocation_id.is_some() {
+        drop(EARLY.lock().await);
+    }
+    let pending = if exclude_invocation_id.is_none() {
+        PendingLogs::capture()
+    } else {
+        None
+    };
     let traces = crate::state::invocation_entry::take_all_traces();
     let logs = crate::state::invocation_entry::take_all_telemetry_logs(exclude_invocation_id);
-    send_signals(traces, logs).await;
+    let batch = Batch::take(traces, logs);
+    if EARLY.try_lock().is_err() && *early_bytes + batch.bytes() > crate::config::max_buffer_bytes()
+    {
+        drop(EARLY.lock().await);
+    }
+    batch.send_final(pending).await;
 }
 
 /// Build crash/timeout spans and export under the same lock as ordinary and
 /// background flushes, so invocation completion cannot outrun these exports.
 pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
-    let _guard = FLUSH_LOCK.lock().await;
+    let _guard = FLUSH.lock().await;
+    drop(EARLY.lock().await);
     let mut traces = crate::state::invocation_entry::take_all_traces();
     for (invocation_id, error_type) in error_invocation_ids {
         match crate::otlp::span_mutations::build_synthetic_trace(
@@ -67,15 +86,21 @@ pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
             ),
         }
     }
+    let pending = PendingLogs::capture();
     let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
-    send_signals(traces, logs).await;
+    Batch::take(traces, logs).send_final(pending).await;
 }
 
 /// Early flush while the invocation is still running: everything buffered,
 /// except the request with the handler span, which is still changed when the
 /// return value is captured.
 pub async fn flush_while_running() {
-    let _guard = FLUSH_LOCK.lock().await;
+    let mut early_bytes = FLUSH.lock().await;
+    let _early = EARLY.lock().await;
+    // A final flush may have won the lock after the worker woke up.
+    if !crate::otlp::flusher::invocation_running() {
+        return;
+    }
     let traces = crate::state::invocation_entry::take_flushable_traces();
     let mut ids: Vec<&String> = traces
         .iter()
@@ -89,19 +114,58 @@ pub async fn flush_while_running() {
     let logs = crate::state::invocation_entry::take_telemetry_logs_while_running(
         crate::config::flush_threshold_bytes(),
     );
-    send_signals(traces, logs).await;
+    let batch = Batch::take(traces, logs);
+    *early_bytes = batch.bytes();
+    drop(early_bytes);
+    batch.send().await;
 }
 
-async fn send_signals(
+struct Batch {
     traces: Vec<StoredTrace>,
-    logs: Vec<crate::state::invocation_data::TelemetryLog>,
-) {
-    tokio::join!(
-        send_traces(traces),
-        flush_otlp_logs(),
-        send_telemetry_logs_chunked(logs),
-        flush_metrics(),
-    );
+    logs: Vec<TelemetryLog>,
+    sdk_logs: Vec<StoredLog>,
+    metrics: Vec<StoredMetric>,
+}
+
+impl Batch {
+    fn take(traces: Vec<StoredTrace>, logs: Vec<TelemetryLog>) -> Self {
+        Self {
+            traces,
+            logs,
+            sdk_logs: take_logs(),
+            metrics: take_metrics(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.traces.iter().map(|t| t.body.len()).sum::<usize>()
+            + self.logs.iter().map(telemetry_log_size).sum::<usize>()
+            + self.sdk_logs.iter().map(|l| l.body.len()).sum::<usize>()
+            + self.metrics.iter().map(|m| m.body.len()).sum::<usize>()
+    }
+
+    async fn send_final(self, pending: Option<PendingLogs>) {
+        self.send().await;
+        // Lambda can freeze us as soon as this returns, even for an empty batch.
+        // Release both batches' memory before encoding any trailing lines.
+        drop(EARLY.lock().await);
+        if let Some(pending) = pending {
+            // Parsing continued during HTTP requests. Drain once, before the
+            // invocation's trace context is deleted and Lambda can freeze us.
+            pending.finish().await;
+            let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
+            send_telemetry_logs_chunked(logs).await;
+        }
+    }
+
+    async fn send(self) {
+        tokio::join!(
+            send_traces(self.traces),
+            send_otlp_logs(self.sdk_logs),
+            send_telemetry_logs_chunked(self.logs),
+            send_metrics(self.metrics),
+        );
+    }
 }
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -130,17 +194,21 @@ fn chunk_by_size<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
     chunks
 }
 
-async fn send_telemetry_logs_chunked(logs: Vec<crate::state::invocation_data::TelemetryLog>) {
+async fn send_telemetry_logs_chunked(logs: Vec<TelemetryLog>) {
     for chunk in chunk_by_size(logs, telemetry_log_size) {
-        send_telemetry_logs(&chunk).await;
+        send_request("/v1/logs", chunk.len(), "logs", || {
+            build_telemetry_request(chunk)
+        })
+        .await;
     }
 }
 
-async fn send_telemetry_logs(logs: &[crate::state::invocation_data::TelemetryLog]) {
-    let log_records = map_logs_to_otlp(logs);
+fn build_telemetry_request(logs: Vec<TelemetryLog>) -> Option<Vec<u8>> {
+    let log_records = map_logs_to_otlp(&logs);
+    drop(logs);
 
     if log_records.is_empty() {
-        return;
+        return None;
     }
 
     let resource_logs = ResourceLogs {
@@ -167,40 +235,24 @@ async fn send_telemetry_logs(logs: &[crate::state::invocation_data::TelemetryLog
         resource_logs: vec![resource_logs],
     };
 
-    let body = export_request.encode_to_vec();
-
-    let _ = send_request("/v1/logs", hyper::Method::POST, body, logs.len(), "logs").await;
+    Some(export_request.encode_to_vec())
 }
 
-async fn flush_otlp_logs() {
-    for chunk in chunk_by_size(take_logs(), |l| l.body.len()) {
-        let log_count = chunk.len();
-        if let Some(body) = build_logs_request(chunk) {
-            let _ = send_request(
-                "/v1/logs",
-                hyper::Method::POST,
-                body,
-                log_count,
-                "otlp logs",
-            )
-            .await;
-        }
+async fn send_otlp_logs(logs: Vec<StoredLog>) {
+    for chunk in chunk_by_size(logs, |l| l.body.len()) {
+        send_request("/v1/logs", chunk.len(), "otlp logs", || {
+            build_logs_request(chunk)
+        })
+        .await;
     }
 }
 
-async fn flush_metrics() {
-    for chunk in chunk_by_size(take_metrics(), |m| m.body.len()) {
-        let metric_count = chunk.len();
-        if let Some(body) = build_metrics_request(chunk) {
-            let _ = send_request(
-                "/v1/metrics",
-                hyper::Method::POST,
-                body,
-                metric_count,
-                "otlp metrics",
-            )
-            .await;
-        }
+async fn send_metrics(metrics: Vec<StoredMetric>) {
+    for chunk in chunk_by_size(metrics, |m| m.body.len()) {
+        send_request("/v1/metrics", chunk.len(), "otlp metrics", || {
+            build_metrics_request(chunk)
+        })
+        .await;
     }
 }
 
@@ -244,17 +296,10 @@ fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
 
 async fn send_traces(traces: Vec<StoredTrace>) {
     for chunk in chunk_by_size(traces, |t| t.body.len()) {
-        let trace_count = chunk.len();
-        if let Some(body) = _build_traces_request(chunk) {
-            let _ = send_request(
-                "/v1/traces",
-                hyper::Method::POST,
-                body,
-                trace_count,
-                "buffered traces",
-            )
-            .await;
-        }
+        send_request("/v1/traces", chunk.len(), "buffered traces", || {
+            _build_traces_request(chunk)
+        })
+        .await;
     }
 }
 
@@ -348,14 +393,17 @@ fn _build_otlp_request(
 
 async fn send_request(
     path: &str,
-    method: hyper::Method,
-    body: Vec<u8>,
     item_count: usize,
     item_type: &str,
-) -> Result<(), ()> {
+    build: impl FnOnce() -> Option<Vec<u8>>,
+) {
     if crate::config::get_dash0_token().is_none() {
-        return Ok(());
+        return;
     }
+    let encoding = ENCODE.lock().await;
+    let Some(body) = build() else {
+        return;
+    };
 
     // Compress once, before the retry loop: re-gzipping the identical payload on
     // every attempt would waste CPU during the post-invocation flush window.
@@ -373,7 +421,7 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         }
     } else {
@@ -381,11 +429,12 @@ async fn send_request(
     };
     // Attempts share immutable bytes rather than cloning the payload per retry.
     let body = Bytes::from(body);
+    drop(encoding);
 
     let max_attempts = request_retries() + 1;
 
     for attempt in 1..=max_attempts {
-        let req = match _build_otlp_request(path, method.clone(), body.clone(), gzip_encoded) {
+        let req = match _build_otlp_request(path, hyper::Method::POST, body.clone(), gzip_encoded) {
             Ok(req) => req,
             Err(err) => {
                 tracing::error!(
@@ -394,7 +443,7 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         };
 
@@ -418,7 +467,7 @@ async fn send_request(
                         start.elapsed().as_millis(),
                         resp.status()
                     );
-                    return Ok(());
+                    return;
                 } else {
                     tracing::error!(
                         "[{}] Error sending {} Non-2xx sending {} in {} ms: status={} (attempt {}/{})",
@@ -455,8 +504,6 @@ async fn send_request(
             }
         }
     }
-
-    Err(())
 }
 
 fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {

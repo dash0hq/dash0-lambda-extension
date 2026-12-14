@@ -388,20 +388,58 @@ pub async fn settle_and_report() {
 /// Settles, at most twice `SETTLE_LIMIT` in all: the blocking pool may have
 /// no free thread to run `settle` on, and the runtime may wait meanwhile.
 async fn settle_bounded() -> bool {
-    let settle = tokio::task::spawn_blocking(|| settle(SETTLE_LIMIT));
+    // Publish the target even if the blocking pool cannot start the waiter.
+    let barrier = request_barrier();
+    let settle = tokio::task::spawn_blocking(move || {
+        wait_for_barrier(barrier, Instant::now() + SETTLE_LIMIT)
+    });
     matches!(
         tokio::time::timeout(2 * SETTLE_LIMIT, settle).await,
         Ok(Ok(true))
     )
 }
 
-/// Waits until every byte the runtime wrote before this call is parsed and
-/// stored as a function log, or `limit` passes. Returns whether it settled.
-/// Bytes written after the call, and copies the tee dropped, are not waited for.
-///
-/// `settle_and_report` calls this before an invocation's end is exported,
-/// when the runtime asked for its next event or failed.
-pub fn settle(limit: Duration) -> bool {
+/// Capture the outstanding parser work before taking the final log batch.
+/// Reuse the original target so a background writer cannot extend the wait.
+pub struct PendingLogs {
+    barrier: u64,
+    deadline: Instant,
+}
+
+impl PendingLogs {
+    pub fn capture() -> Option<Self> {
+        if !is_active() {
+            return None;
+        }
+        let barrier = REQUESTED.load(Ordering::SeqCst);
+        SETTLED.lock().iter().any(|&s| s < barrier).then(|| Self {
+            barrier,
+            deadline: Instant::now() + Duration::from_secs(1),
+        })
+    }
+
+    pub async fn finish(self) {
+        let deadline = self.deadline;
+        if SETTLED.lock().iter().any(|&s| s < self.barrier) {
+            let wait =
+                tokio::task::spawn_blocking(move || wait_for_barrier(self.barrier, deadline));
+            if !matches!(
+                tokio::time::timeout_at(deadline.into(), wait).await,
+                Ok(Ok(true))
+            ) {
+                tracing::warn!("[{}] Log tee still behind at final export; remaining lines may arrive in a later invocation", crate::log_prefix());
+            }
+        }
+        report_losses();
+    }
+}
+
+#[cfg(test)]
+fn settle(limit: Duration) -> bool {
+    wait_for_barrier(request_barrier(), Instant::now() + limit)
+}
+
+fn request_barrier() -> u64 {
     let barrier = REQUESTED.fetch_add(1, Ordering::SeqCst) + 1;
     for wake in &WAKE {
         let fd = wake.load(Ordering::SeqCst);
@@ -410,7 +448,10 @@ pub fn settle(limit: Duration) -> bool {
             unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
         }
     }
-    let deadline = Instant::now() + limit;
+    barrier
+}
+
+fn wait_for_barrier(barrier: u64, deadline: Instant) -> bool {
     let mut settled = SETTLED.lock();
     while settled.iter().any(|&s| s < barrier) {
         if SETTLED_CHANGED
@@ -458,7 +499,7 @@ pub fn report_losses() {
         }
     }
     let dropped = DROPPED_COPY_BYTES.load(Ordering::Relaxed);
-    let new = dropped - REPORTED_DROPS.swap(dropped, Ordering::Relaxed);
+    let new = dropped.saturating_sub(REPORTED_DROPS.fetch_max(dropped, Ordering::Relaxed));
     if new > 0 {
         let record = serde_json::json!({ "droppedBytes": new });
         records.push(log(micros_now(), LOG_TEE_DROPPED, record));
@@ -1384,7 +1425,7 @@ fn function_log(text: &str, micros: Option<u64>, invocation_id: Option<String>) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn frame(frame_type: u32, micros: u64, body: &str) -> Vec<u8> {
@@ -1666,6 +1707,25 @@ mod tests {
         for (channel, reader) in open_fifos(dir).unwrap().0 {
             spawn_drain(channel, reader, store).unwrap();
         }
+    }
+
+    /// Only for an isolated exporter test: hold a real parser before its store.
+    pub(crate) fn stall_last_line() -> std::sync::mpsc::Sender<()> {
+        static RELEASE: Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+            parking_lot::const_mutex(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *RELEASE.lock() = Some(rx);
+        let dir = std::env::temp_dir().join(format!("dash0-last-line-{}", std::process::id()));
+        spawn_tee(&dir, |records| {
+            if let Some(rx) = RELEASE.lock().take() {
+                rx.recv().unwrap();
+            }
+            store(records);
+        });
+        ACTIVE.store(true, Ordering::SeqCst);
+        std::fs::write(dir.join("out"), b"last-line\n").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        tx
     }
 
     fn open_fds() -> Vec<i32> {

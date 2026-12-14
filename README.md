@@ -83,6 +83,10 @@ The extension layers are published to the following AWS regions:
 
   Within a flush, traces, OTLP logs, Lambda telemetry logs, and metrics are exported concurrently as separate OTLP requests, with up to four requests in flight. The flush waits for every export, including retries, to finish. Each stream still sends its chunks sequentially. Concurrent exports need more working memory than sequential exports; see the [export benchmarks](benchmarks/README.md#high-volume-export-hardening).
 
+  With `DASH0_NEXT`, the final flush can overlap one early flush if their combined estimated size fits within `DASH0_MAX_BUFFER_SIZE`. This allows up to eight requests in flight. The later batch can arrive first. The extension waits for both batches, including retries, before it finishes the invocation.
+
+  If the log tee is still parsing a burst when the final flush starts, parsing continues during export. The extension gives the parser up to one second from the start of the final flush, then sends any remaining parsed lines. That last send can add another network round trip. If the parser misses the deadline, the extension logs a warning and lines may arrive on a later invocation.
+
 * `DASH0_EXTENSION_LOG_LEVEL` - Log level for the extension itself. Valid values: `trace`, `debug`, `info`, `warn`, `error`. Default: `warn`.
 
 * `DASH0_DISTRO_DEBUG` - When set to true, additional logs related to tracing and auto-instrumentation will be emitted. Default: `false`.
