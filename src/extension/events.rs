@@ -100,6 +100,7 @@ async fn flush_if_needed(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     if crate::config::is_next() {
+        crate::extension::log_tee::settle_and_report().await;
         finalize_finished_invocations();
     }
     crate::otlp::exporter::flush(invocation_id).await;
@@ -129,6 +130,7 @@ async fn wait_for_invocation_finished(invocation_id: &str) {
         );
         return;
     }
+    crate::extension::log_tee::settle_and_report().await;
     finalize_finished_invocations();
     crate::otlp::exporter::flush(None).await;
     crate::state::invocation_entry::delete_done_invocations();

@@ -33,9 +33,6 @@ static HTTP_CLIENT: Lazy<Client<HttpConnector, ReqBody>> =
 static RESPONDED: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
 /// DASH0_NEXT: events handed to the runtime so far.
 static EVENTS_DELIVERED: AtomicUsize = AtomicUsize::new(0);
-/// How long an invocation's end waits for the tee to store its last lines.
-/// Settling takes well under a millisecond unless the runtime is flooding.
-const SETTLE_LIMIT: Duration = Duration::from_millis(100);
 
 fn now_ms() -> f64 {
     SystemTime::now()
@@ -65,16 +62,7 @@ async fn finish_responded_invocation() {
     if !crate::extension::log_tee::is_active() {
         return;
     }
-    let settled = settle_tee().await;
-    if !settled {
-        tracing::warn!(
-            "[{}] Log tee did not settle within {} ms; late lines of {} may be missing from it",
-            crate::log_prefix(),
-            SETTLE_LIMIT.as_millis(),
-            responded.as_deref().unwrap_or("the last invocation")
-        );
-    }
-    crate::extension::log_tee::report_losses();
+    crate::extension::log_tee::settle_and_report().await;
     let Some(id) = responded else {
         return;
     };
@@ -83,17 +71,6 @@ async fn finish_responded_invocation() {
     }
     crate::otlp::flusher::invocation_finished();
     invocation_entry::mark_existing_finished(&id);
-}
-
-/// Waits for the tee to settle, at most twice `SETTLE_LIMIT` in all: the
-/// blocking pool may have no free thread to run `settle` on, and the
-/// runtime waits in `/next` meanwhile.
-async fn settle_tee() -> bool {
-    let settle = tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT));
-    matches!(
-        tokio::time::timeout(2 * SETTLE_LIMIT, settle).await,
-        Ok(Ok(true))
-    )
 }
 
 fn req_empty() -> ReqBody {
@@ -467,26 +444,6 @@ mod tests {
     //! see `shared_sandbox`. This module must be the only place in the test
     //! binary that touches `AWS_LAMBDA_RUNTIME_API` / `sandbox_runtime_api()`,
     //! and its tests are `#[serial]` to avoid racing each other.
-
-    #[test]
-    fn settling_the_tee_gives_up_when_no_blocking_thread_is_free() {
-        // Arrange: a runtime whose only blocking thread is busy for 5 s.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(5)));
-        let started = std::time::Instant::now();
-
-        // Act
-        let settled = rt.block_on(super::settle_tee());
-
-        // Assert: the runtime's /next waits about 200 ms, not 5 s.
-        assert!(!settled);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        rt.shutdown_background();
-    }
 
     use std::collections::HashMap;
     use std::convert::Infallible;

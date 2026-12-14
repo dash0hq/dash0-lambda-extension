@@ -364,12 +364,43 @@ static PROGRESS: [Mutex<Progress>; 3] = [
     }),
 ];
 
+/// How long an invocation's end waits for the tee to store its last lines.
+/// Settling takes well under a millisecond unless the runtime is flooding.
+const SETTLE_LIMIT: Duration = Duration::from_millis(100);
+
+/// Before anything exports an invocation's end (the runtime's `/next`, an
+/// error, shutdown): waits until the tee stored what the runtime wrote, then
+/// reports what it lost. Does nothing while the tee is off.
+pub async fn settle_and_report() {
+    if !is_active() {
+        return;
+    }
+    if !settle_bounded().await {
+        tracing::warn!(
+            "[{}] Log tee did not settle within {} ms; the last lines may be missing from the invocation's export",
+            crate::log_prefix(),
+            SETTLE_LIMIT.as_millis()
+        );
+    }
+    report_losses();
+}
+
+/// Settles, at most twice `SETTLE_LIMIT` in all: the blocking pool may have
+/// no free thread to run `settle` on, and the runtime may wait meanwhile.
+async fn settle_bounded() -> bool {
+    let settle = tokio::task::spawn_blocking(|| settle(SETTLE_LIMIT));
+    matches!(
+        tokio::time::timeout(2 * SETTLE_LIMIT, settle).await,
+        Ok(Ok(true))
+    )
+}
+
 /// Waits until every byte the runtime wrote before this call is parsed and
 /// stored as a function log, or `limit` passes. Returns whether it settled.
 /// Bytes written after the call, and copies the tee dropped, are not waited for.
 ///
-/// The runtime proxy calls this once the runtime asked for its next event:
-/// all of the finished invocation's writes are in the FIFOs by then.
+/// `settle_and_report` calls this before an invocation's end is exported,
+/// when the runtime asked for its next event or failed.
 pub fn settle(limit: Duration) -> bool {
     let barrier = REQUESTED.fetch_add(1, Ordering::SeqCst) + 1;
     for wake in &WAKE {
@@ -1564,6 +1595,26 @@ mod tests {
         // Assert
         assert!(!records.is_empty());
         assert!(texts(&records).iter().all(|t| t.len() <= MAX_LINE));
+    }
+
+    #[test]
+    fn settling_the_tee_gives_up_when_no_blocking_thread_is_free() {
+        // Arrange: a runtime whose only blocking thread is busy for 5 s.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(5)));
+        let started = std::time::Instant::now();
+
+        // Act
+        let settled = rt.block_on(settle_bounded());
+
+        // Assert: the runtime's /next waits about 200 ms, not 5 s.
+        assert!(!settled);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        rt.shutdown_background();
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
             .cloned()
             .collect();
         if !claimed.is_empty() {
+            // The failed invocation's last lines may still be in the tee.
+            crate::extension::log_tee::settle_and_report().await;
             crate::otlp::exporter::flush_runtime_errors(&claimed).await;
         }
         // Only after the batch's logs are stored: finishing lets the event
