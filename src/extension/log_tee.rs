@@ -331,8 +331,9 @@ enum Mark {
     Invocation(Option<String>),
     /// When the following bytes were copied, in µs since the epoch.
     Time(u64),
-    /// Copies were dropped here: what came before does not continue.
-    Gap,
+    /// This many bytes of copies were dropped here: what came before does
+    /// not continue.
+    Gap(usize),
 }
 
 /// The marks of each copy stream, by offset.
@@ -714,8 +715,9 @@ impl Tee {
         dropped_copy(bytes);
         let at = COPIED[self.channel.index()].load(Ordering::SeqCst);
         let mut segments = SEGMENTS[self.channel.index()].lock();
-        if !matches!(segments.back(), Some((last, Mark::Gap)) if *last == at) {
-            segments.push_back((at, Mark::Gap));
+        match segments.back_mut() {
+            Some((last, Mark::Gap(gap))) if *last == at => *gap += bytes,
+            _ => segments.push_back((at, Mark::Gap(bytes))),
         }
     }
 
@@ -1014,7 +1016,9 @@ fn parse(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) -> std::io
                     match segments.pop_front().map(|(_, mark)| mark) {
                         Some(Mark::Invocation(id)) => invocation_id = id,
                         Some(Mark::Time(micros)) => parser.copied_at = micros,
-                        Some(Mark::Gap) => records.extend(parser.gap(channel, &invocation_id)),
+                        Some(Mark::Gap(dropped)) => {
+                            records.extend(parser.gap(channel, dropped, &invocation_id))
+                        }
                         None => {}
                     }
                 }
@@ -1227,9 +1231,17 @@ struct Parser {
 }
 
 impl Parser {
-    /// Copies were dropped: the bytes held so far do not continue with the
-    /// next ones. A held line is stored as it is; part of a frame is dropped.
-    fn gap(&mut self, channel: Channel, invocation_id: &Option<String>) -> Vec<TelemetryLog> {
+    /// `dropped` bytes of copies were dropped: the bytes held so far do not
+    /// continue with the next ones. A held line is stored as it is; part of a
+    /// frame is dropped. Inside the skipped rest of a cut frame, the dropped
+    /// bytes count towards the skip, so the bytes after them are still
+    /// skipped up to the frame's end.
+    fn gap(
+        &mut self,
+        channel: Channel,
+        dropped: usize,
+        invocation_id: &Option<String>,
+    ) -> Vec<TelemetryLog> {
         let mut records = Vec::new();
         if !matches!(channel, Channel::TelemetryLogFd) && !self.partial.is_empty() {
             let line = self.partial.strip_suffix(b"\r").unwrap_or(&self.partial);
@@ -1242,7 +1254,8 @@ impl Parser {
         }
         self.partial.clear();
         self.scanned = 0;
-        self.skip = 0;
+        // Past the frame's end, the next bytes may start anywhere: resync.
+        self.skip = self.skip.saturating_sub(dropped);
         records
     }
 
@@ -1656,6 +1669,59 @@ pub(crate) mod tests {
         assert!(!settled);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         rt.shutdown_background();
+    }
+
+    /// Feeds a 3 MiB frame, then a 100-byte frame, then a short one, with
+    /// `dropped` bytes cut out right after the first 1 MiB + 1 byte of the big
+    /// frame's body: the copies the tee dropped there, and the gap they leave.
+    fn big_frame_with_a_gap(dropped: usize) -> Vec<TelemetryLog> {
+        let micros = now_micros();
+        let big = frame(0xa55a_0003, micros, &"x".repeat(3 * MAX_LINE));
+        let middle = frame(0xa55a_0003, micros, &"m".repeat(100));
+        let after = frame(0xa55a_0003, micros, "after\n");
+        let bytes = [big, middle, after].concat();
+        let cut = FRAME_HEADER + MAX_LINE + 1;
+        let mut parser = Parser::default();
+        let mut records = parser.push(Channel::TelemetryLogFd, &bytes[..cut], None);
+        records.extend(parser.gap(Channel::TelemetryLogFd, dropped, &None));
+        for read in bytes[cut + dropped..].chunks(256 * 1024) {
+            records.extend(parser.push(Channel::TelemetryLogFd, read, None));
+        }
+        records
+    }
+
+    #[test]
+    fn a_gap_inside_the_skipped_rest_of_a_cut_frame_still_skips_the_rest() {
+        // Arrange + Act: 64 KiB of the skipped rest were dropped.
+        let records = big_frame_with_a_gap(64 * 1024);
+
+        // Assert: only the cut record and the two frames after it.
+        let lens: Vec<_> = texts(&records).iter().map(|t| t.len()).collect();
+        assert_eq!(lens, vec![MAX_LINE, 100, 5], "{} records", records.len());
+    }
+
+    #[test]
+    fn a_gap_ending_exactly_at_the_end_of_a_cut_frame_resumes_with_the_next_frame() {
+        // Arrange + Act: the whole skipped rest was dropped.
+        let records = big_frame_with_a_gap(2 * MAX_LINE - 1);
+
+        // Assert
+        let lens: Vec<_> = texts(&records).iter().map(|t| t.len()).collect();
+        assert_eq!(lens, vec![MAX_LINE, 100, 5]);
+    }
+
+    #[test]
+    fn a_gap_past_the_end_of_a_cut_frame_resyncs_on_the_next_whole_frame() {
+        // Arrange + Act: the rest and the next frame's header and 40 bytes
+        // were dropped, so its last 60 bytes have no frame to belong to.
+        let records = big_frame_with_a_gap(2 * MAX_LINE - 1 + FRAME_HEADER + 40);
+
+        // Assert: those 60 bytes are kept as text, and the frame after them
+        // is parsed again.
+        let texts = texts(&records);
+        assert_eq!(texts.first().map(|t| t.len()), Some(MAX_LINE));
+        assert_eq!(texts.last(), Some(&"after"));
+        assert_eq!(texts[1..texts.len() - 1].concat(), "m".repeat(60));
     }
 
     #[test]
@@ -2363,7 +2429,7 @@ pub(crate) mod tests {
 
         // Act
         let mut records = parser.push(Channel::TelemetryLogFd, header, None);
-        records.extend(parser.gap(Channel::TelemetryLogFd, &None));
+        records.extend(parser.gap(Channel::TelemetryLogFd, 0, &None));
         records.extend(parser.push(Channel::TelemetryLogFd, &later, None));
 
         // Assert
