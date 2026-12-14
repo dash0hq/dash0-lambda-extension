@@ -65,9 +65,7 @@ async fn finish_responded_invocation() {
     if !crate::extension::log_tee::is_active() {
         return;
     }
-    let settled = tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT))
-        .await
-        .unwrap_or(false);
+    let settled = settle_tee().await;
     if !settled {
         tracing::warn!(
             "[{}] Log tee did not settle within {} ms; late lines of {} may be missing from it",
@@ -85,6 +83,17 @@ async fn finish_responded_invocation() {
     }
     crate::otlp::flusher::invocation_finished();
     invocation_entry::mark_existing_finished(&id);
+}
+
+/// Waits for the tee to settle, at most twice `SETTLE_LIMIT` in all: the
+/// blocking pool may have no free thread to run `settle` on, and the
+/// runtime waits in `/next` meanwhile.
+async fn settle_tee() -> bool {
+    let settle = tokio::task::spawn_blocking(|| crate::extension::log_tee::settle(SETTLE_LIMIT));
+    matches!(
+        tokio::time::timeout(2 * SETTLE_LIMIT, settle).await,
+        Ok(Ok(true))
+    )
 }
 
 fn req_empty() -> ReqBody {
@@ -458,6 +467,26 @@ mod tests {
     //! see `shared_sandbox`. This module must be the only place in the test
     //! binary that touches `AWS_LAMBDA_RUNTIME_API` / `sandbox_runtime_api()`,
     //! and its tests are `#[serial]` to avoid racing each other.
+
+    #[test]
+    fn settling_the_tee_gives_up_when_no_blocking_thread_is_free() {
+        // Arrange: a runtime whose only blocking thread is busy for 5 s.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(5)));
+        let started = std::time::Instant::now();
+
+        // Act
+        let settled = rt.block_on(super::settle_tee());
+
+        // Assert: the runtime's /next waits about 200 ms, not 5 s.
+        assert!(!settled);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        rt.shutdown_background();
+    }
 
     use std::collections::HashMap;
     use std::convert::Infallible;
