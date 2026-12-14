@@ -151,6 +151,7 @@ pub fn start() {
             mb
         );
     }
+    Lazy::force(&DEFERRED_LOGS);
     let started = open_fifos(&dir).and_then(|(readers, ack)| {
         for (channel, reader) in readers {
             spawn_drain(channel, reader, store)?;
@@ -491,11 +492,14 @@ fn drain(channel: Channel, reader: File, copy: i32, wake: i32) {
         libc::fcntl(fifo, libc::F_SETFL, flags | libc::O_NONBLOCK);
         libc::fcntl(fifo, libc::F_SETPIPE_SZ, PIPE_SIZE)
     };
-    tracing::info!(
-        "[{}] Log tee {} buffers {} bytes",
-        crate::log_prefix(),
-        channel.fifo(),
-        size
+    log_later(
+        tracing::Level::INFO,
+        format!(
+            "[{}] Log tee {} buffers {} bytes",
+            crate::log_prefix(),
+            channel.fifo(),
+            size
+        ),
     );
     let mut tee = Tee {
         channel,
@@ -719,12 +723,15 @@ impl Tee {
     fn fall_back(&mut self, call: &str) {
         let e = std::io::Error::last_os_error();
         self.zero_copy = false;
-        tracing::info!(
-            "[{}] Log tee {}: {} unsupported, reading and writing instead: {}",
-            crate::log_prefix(),
-            self.channel.fifo(),
-            call,
-            e
+        log_later(
+            tracing::Level::INFO,
+            format!(
+                "[{}] Log tee {}: {} unsupported, reading and writing instead: {}",
+                crate::log_prefix(),
+                self.channel.fifo(),
+                call,
+                e
+            ),
         );
     }
 
@@ -840,9 +847,12 @@ fn fifo_len(fd: i32) -> libc::c_int {
 
 fn dropped_copy(bytes: usize) {
     if DROPPED_COPY_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
-        tracing::warn!(
-            "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
-            crate::log_prefix()
+        log_later(
+            tracing::Level::WARN,
+            format!(
+                "[{}] Log tee is behind; dropping copies of function logs (they still reach CloudWatch)",
+                crate::log_prefix()
+            ),
         );
     }
 }
@@ -999,13 +1009,42 @@ fn drain_stopped(channel: Channel, e: std::io::Error) {
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
-    tracing::error!(
-        "[{}] Log tee stopped copying {}: {}",
-        crate::log_prefix(),
-        channel.fifo(),
-        e
+    log_later(
+        tracing::Level::ERROR,
+        format!(
+            "[{}] Log tee stopped copying {}: {}",
+            crate::log_prefix(),
+            channel.fifo(),
+            e
+        ),
     );
     mark_settled(channel, u64::MAX);
+}
+
+/// The extension's own log lines from the drain threads, which a thread of
+/// their own writes: writing to the extension's stdout can block, and a
+/// blocked drain thread blocks the runtime. When it falls behind, lines are
+/// dropped.
+static DEFERRED_LOGS: Lazy<std::sync::mpsc::SyncSender<(tracing::Level, String)>> =
+    Lazy::new(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<(tracing::Level, String)>(64);
+        let _ = std::thread::Builder::new()
+            .name("tee-log".into())
+            .spawn(move || {
+                for (level, message) in receiver {
+                    match level {
+                        tracing::Level::ERROR => tracing::error!("{message}"),
+                        tracing::Level::WARN => tracing::warn!("{message}"),
+                        _ => tracing::info!("{message}"),
+                    }
+                }
+            });
+        sender
+    });
+
+/// Logs from a drain thread without ever waiting on the extension's stdout.
+fn log_later(level: tracing::Level, message: String) {
+    let _ = DEFERRED_LOGS.try_send((level, message));
 }
 
 fn forward(channel: Channel, bytes: &[u8]) {
@@ -1024,21 +1063,27 @@ fn forward(channel: Channel, bytes: &[u8]) {
     if target.pending.len() + bytes.len() <= MAX_PENDING {
         target.pending.extend_from_slice(bytes);
     } else if DROPPED_BYTES.fetch_add(bytes.len(), Ordering::Relaxed) == 0 {
-        tracing::error!(
-            "[{}] Log tee dropped runtime output: the original {} is not open",
-            crate::log_prefix(),
-            channel.fifo()
+        log_later(
+            tracing::Level::ERROR,
+            format!(
+                "[{}] Log tee dropped runtime output: the original {} is not open",
+                crate::log_prefix(),
+                channel.fifo()
+            ),
         );
     }
 }
 
 fn forward_failed(channel: Channel, bytes: usize, e: std::io::Error) {
     if DROPPED_BYTES.fetch_add(bytes, Ordering::Relaxed) == 0 {
-        tracing::error!(
-            "[{}] Log tee cannot forward to the original {}: {}",
-            crate::log_prefix(),
-            channel.fifo(),
-            e
+        log_later(
+            tracing::Level::ERROR,
+            format!(
+                "[{}] Log tee cannot forward to the original {}: {}",
+                crate::log_prefix(),
+                channel.fifo(),
+                e
+            ),
         );
     }
 }
@@ -1876,6 +1921,44 @@ mod tests {
             attribute(record, crate::otlp::attributes::FAAS_INVOCATION_ID),
             string("req-1")
         );
+    }
+
+    #[test]
+    fn a_blocked_extension_log_does_not_block_the_runtime() {
+        if !alone() {
+            return run_alone("a_blocked_extension_log_does_not_block_the_runtime", &[]);
+        }
+        // Arrange: the extension's own log output never accepts a byte, as
+        // when nothing reads its stdout, and a parser stuck long enough that
+        // the copies overflow and the drain thread has a warning to log.
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                loop {
+                    std::thread::park();
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        tracing_subscriber::fmt().with_writer(|| Stuck).init();
+        fn stall(_: Vec<TelemetryLog>) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let dir = crate::config::user::log_tee_dir();
+        let arrived = capture_original(Channel::Stdout);
+        spawn_tee(&dir, stall);
+        let output = runtime_output();
+
+        // Act
+        let written = write_like_the_runtime(dir.join("out"), output.clone());
+
+        // Assert: the runtime wrote everything and the original got it all.
+        let written = written.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(written, Ok(Ok(()))), "runtime write: {written:?}");
+        wait_for_bytes(&arrived, output.len());
+        assert!(DROPPED_COPY_BYTES.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
