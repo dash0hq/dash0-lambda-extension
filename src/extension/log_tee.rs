@@ -947,8 +947,14 @@ fn parse(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) -> std::io
                     }
                 }
             }
-            records.extend(parser.push(channel, &buf[start..end], invocation_id.clone()));
-            store(records);
+            push_in_pieces(
+                &mut parser,
+                channel,
+                &buf[start..end],
+                &invocation_id,
+                records,
+                store,
+            );
             start = end;
         }
         offset += n as u64;
@@ -961,6 +967,28 @@ fn parse(channel: Channel, copies: i32, store: fn(Vec<TelemetryLog>)) -> std::io
             }
         }
     }
+}
+
+/// Bytes parsed per batch of records. A read of empty lines turns each byte
+/// into a record of a few hundred bytes, so a whole read at once would
+/// allocate far more than the buffer admits before `store` could refuse it.
+const PIECE: usize = 4 * 1024;
+
+/// Parses `bytes` and stores their records, `PIECE` bytes at a time, after
+/// `records` parsed before them.
+fn push_in_pieces(
+    parser: &mut Parser,
+    channel: Channel,
+    bytes: &[u8],
+    invocation_id: &Option<String>,
+    mut records: Vec<TelemetryLog>,
+    store: fn(Vec<TelemetryLog>),
+) {
+    for piece in bytes.chunks(PIECE) {
+        records.extend(parser.push(channel, piece, invocation_id.clone()));
+        store(std::mem::take(&mut records));
+    }
+    store(records);
 }
 
 fn wake_pipe() -> std::io::Result<[i32; 2]> {
@@ -1842,6 +1870,49 @@ mod tests {
 
     fn string(value: &str) -> Option<opentelemetry_proto::tonic::common::v1::any_value::Value> {
         Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value.into()))
+    }
+
+    /// Peak resident memory of this process, in bytes.
+    fn peak_memory() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            * 1024
+    }
+
+    #[test]
+    fn a_flood_of_empty_lines_takes_no_more_memory_than_the_buffer_allows() {
+        if !alone() {
+            return run_alone(
+                "a_flood_of_empty_lines_takes_no_more_memory_than_the_buffer_allows",
+                &[("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "256")],
+            );
+        }
+        // Arrange: a 256 MB function (a 25.6 MB buffer), and 1 MiB of empty
+        // lines, a record each, read like the parser reads them.
+        let id = Some("8d1c2a4e-1111-4222-8333-944455556666".to_string());
+        let flood = vec![b'\n'; 1024 * 1024];
+        let mut parser = Parser::default();
+        let before = peak_memory();
+
+        // Act
+        for read in flood.chunks(CHUNK) {
+            push_in_pieces(&mut parser, Channel::Stdout, read, &id, Vec::new(), store);
+        }
+
+        // Assert: what was admitted fills the buffer, and memory grew by not
+        // much more than that.
+        let limit = crate::config::user::max_buffer_bytes();
+        assert!(crate::otlp::flusher::buffered_bytes() > limit * 9 / 10);
+        let grown = peak_memory() - before;
+        assert!(
+            grown < limit * 3 / 2,
+            "grew {grown} bytes for a {limit}-byte buffer"
+        );
     }
 
     #[test]
