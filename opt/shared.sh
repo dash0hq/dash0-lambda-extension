@@ -57,7 +57,8 @@ setup_log_tee() {
   local log_fd="${_LAMBDA_TELEMETRY_LOG_FD-}"
   if [[ ! "$log_fd" =~ ^[0-9]+$ ]] || [[ ! -e "/proc/$$/fd/$log_fd" ]]; then
     log_fd=""
-  elif [[ ! -p "/proc/$$/fd/$log_fd" ]]; then
+  elif ((log_fd <= 2)) || [[ ! -p "/proc/$$/fd/$log_fd" ]]; then
+    # A standard fd: redirecting it would close the runtime's stdin, stdout or stderr.
     return 0
   fi
   # Each open on its own, so that a failure closes exactly what is open. Read-write opens of a

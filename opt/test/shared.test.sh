@@ -265,6 +265,15 @@ for fd in 3 17 18 19 20 62; do
     "saved fifo distinct " "$(tee_log_fd "$fd")"
 done
 
+# A log fd of 0, 1 or 2 is one of the runtime's standard channels: redirecting it to the tl FIFO
+# would close stdout or stderr. Writes "closed" when stdout or stderr is no longer open.
+STD_OPEN='target=unchanged; [[ /proc/$$/fd/1 -ef $2/out ]] && target=fifo
+  [[ -e /proc/$$/fd/1 && -e /proc/$$/fd/2 ]] || target=closed; echo "$target" > "$2/result"'
+for fd in 0 1 2; do
+  assert_eq "log tee: leaves the channels alone when the log fd is the standard fd $fd" \
+    "unchanged" "$(with_tee ok '' '' "$STD_OPEN" _LAMBDA_TELEMETRY_LOG_FD="$fd")"
+done
+
 assert_eq "log tee: leaves stdout alone when the log channel is not a pipe" \
   "unchanged" "$(with_tee ok '' 'exec 62>"$2/channel.txt"' "$STDOUT_TARGET" _LAMBDA_TELEMETRY_LOG_FD=62)"
 
