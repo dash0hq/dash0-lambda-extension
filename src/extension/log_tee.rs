@@ -1160,10 +1160,11 @@ impl Parser {
     fn gap(&mut self, channel: Channel, invocation_id: &Option<String>) -> Vec<TelemetryLog> {
         let mut records = Vec::new();
         if !matches!(channel, Channel::TelemetryLogFd) && !self.partial.is_empty() {
-            let line = String::from_utf8_lossy(&self.partial);
-            records.push(function_log(
-                line.strip_suffix('\r').unwrap_or(&line),
+            let line = self.partial.strip_suffix(b"\r").unwrap_or(&self.partial);
+            records.push(capped_log(
+                line,
                 self.line_time(),
+                None,
                 invocation_id.clone(),
             ));
         }
@@ -1186,15 +1187,13 @@ impl Parser {
         self.partial.extend_from_slice(bytes);
         let mut records = Vec::new();
         let line_time = self.line_time();
-        let mut record = |text: &str, micros: Option<u64>, original_len: Option<usize>| {
-            let mut log = function_log(text, micros, invocation_id.clone());
-            if let Some(len) = original_len {
-                log.custom_attributes.push((
-                    crate::otlp::attributes::DASH0_FAAS_LOG_ORIGINAL_BYTES.to_string(),
-                    len.to_string(),
-                ));
-            }
-            records.push(log);
+        let mut record = |bytes: &[u8], micros: Option<u64>, original_len: Option<usize>| {
+            records.push(capped_log(
+                bytes,
+                micros,
+                original_len,
+                invocation_id.clone(),
+            ));
         };
         let mut start = 0;
         match channel {
@@ -1210,7 +1209,7 @@ impl Parser {
                 let rest = &self.partial[start..];
                 if rest.len() < 2 {
                     if rest.first().is_some_and(|&b| b != FRAME_MAGIC[0]) {
-                        record(&String::from_utf8_lossy(rest), line_time, None);
+                        record(rest, line_time, None);
                         start += 1;
                     }
                     break;
@@ -1226,8 +1225,8 @@ impl Parser {
                         if rest.len() < FRAME_HEADER + len {
                             break;
                         }
-                        let text = String::from_utf8_lossy(&rest[FRAME_HEADER..FRAME_HEADER + len]);
-                        record(text.strip_suffix('\n').unwrap_or(&text), Some(micros), None);
+                        let body = &rest[FRAME_HEADER..FRAME_HEADER + len];
+                        record(body.strip_suffix(b"\n").unwrap_or(body), Some(micros), None);
                         start += FRAME_HEADER + len;
                         continue;
                     }
@@ -1238,11 +1237,7 @@ impl Parser {
                         }
                         let body = &rest[FRAME_HEADER..=FRAME_HEADER + MAX_LINE];
                         let cut = char_boundary(body, MAX_LINE);
-                        record(
-                            &String::from_utf8_lossy(&body[..cut]),
-                            Some(micros),
-                            Some(len),
-                        );
+                        record(&body[..cut], Some(micros), Some(len));
                         let held = rest.len().min(FRAME_HEADER + len);
                         self.skip = FRAME_HEADER + len - held;
                         start += held;
@@ -1259,7 +1254,7 @@ impl Parser {
                 let mut text = &rest[..end];
                 while !text.is_empty() {
                     let cut = char_boundary(text, MAX_LINE);
-                    record(&String::from_utf8_lossy(&text[..cut]), line_time, None);
+                    record(&text[..cut], line_time, None);
                     text = &text[cut..];
                 }
                 start += end;
@@ -1267,18 +1262,22 @@ impl Parser {
             Channel::Stdout | Channel::Stderr => {
                 let mut from = self.scanned;
                 while let Some(i) = self.partial[from..].iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&self.partial[start..from + i]);
-                    record(line.strip_suffix('\r').unwrap_or(&line), line_time, None);
+                    let mut line = &self.partial[start..from + i];
+                    line = line.strip_suffix(b"\r").unwrap_or(line);
+                    // The newline can come in the read that took the line past
+                    // MAX_LINE: cut it as a run without a newline would be.
+                    while line.len() > MAX_LINE {
+                        let cut = char_boundary(line, MAX_LINE);
+                        record(&line[..cut], line_time, None);
+                        line = &line[cut..];
+                    }
+                    record(line, line_time, None);
                     start = from + i + 1;
                     from = start;
                 }
                 while self.partial.len() - start >= MAX_LINE {
                     let cut = char_boundary(&self.partial[start..], MAX_LINE);
-                    record(
-                        &String::from_utf8_lossy(&self.partial[start..start + cut]),
-                        line_time,
-                        None,
-                    );
+                    record(&self.partial[start..start + cut], line_time, None);
                     start += cut;
                 }
             }
@@ -1309,6 +1308,33 @@ fn char_boundary(bytes: &[u8], max: usize) -> usize {
         .rev()
         .find(|&i| i > 0 && bytes[i] & 0xc0 != 0x80)
         .unwrap_or(max)
+}
+
+/// A `function` record of `bytes`, at most `MAX_LINE` bytes once decoded:
+/// bytes that are not UTF-8 decode to 3-byte replacement characters, so the
+/// text is cut again after decoding. A cut record carries the length of what
+/// it was cut from, `original_len` or else `bytes`.
+fn capped_log(
+    bytes: &[u8],
+    micros: Option<u64>,
+    original_len: Option<usize>,
+    invocation_id: Option<String>,
+) -> TelemetryLog {
+    let mut text = String::from_utf8_lossy(bytes);
+    let mut original_len = original_len;
+    if text.len() > MAX_LINE {
+        let cut = char_boundary(text.as_bytes(), MAX_LINE);
+        text.to_mut().truncate(cut);
+        original_len = original_len.or(Some(bytes.len()));
+    }
+    let mut log = function_log(&text, micros, invocation_id);
+    if let Some(len) = original_len {
+        log.custom_attributes.push((
+            crate::otlp::attributes::DASH0_FAAS_LOG_ORIGINAL_BYTES.to_string(),
+            len.to_string(),
+        ));
+    }
+    log
 }
 
 fn function_log(text: &str, micros: Option<u64>, invocation_id: Option<String>) -> TelemetryLog {
@@ -1501,6 +1527,43 @@ mod tests {
         );
         assert_eq!(texts(&records[1..]), vec!["after"]);
         assert!(most_held <= FRAME_HEADER + MAX_LINE + 256 * 1024);
+    }
+
+    #[test]
+    fn a_stdout_line_whose_newline_comes_past_1_mib_is_cut_into_records_of_at_most_1_mib() {
+        // Arrange: a line of 1 MiB + 10 bytes, its newline in the read that
+        // crosses 1 MiB.
+        let mut parser = Parser::default();
+        let head = vec![b'a'; MAX_LINE - 10];
+        let tail = [vec![b'b'; 20], b"\n".to_vec()].concat();
+
+        // Act
+        let mut records = parser.push(Channel::Stdout, &head, None);
+        records.extend(parser.push(Channel::Stdout, &tail, None));
+
+        // Assert: nothing lost, nothing over 1 MiB.
+        assert!(texts(&records).iter().all(|t| t.len() <= MAX_LINE));
+        assert_eq!(texts(&records).concat().len(), MAX_LINE + 10);
+    }
+
+    #[test]
+    fn invalid_utf8_is_decoded_into_records_of_at_most_1_mib() {
+        // Arrange: 1 MiB of bytes that are not UTF-8, each of which decodes
+        // to a 3-byte replacement character, on stdout and in a frame.
+        let invalid = vec![0xffu8; MAX_LINE];
+        let line = [invalid.clone(), b"\n".to_vec()].concat();
+        let mut frame_bytes = 0xa55a_0003u32.to_be_bytes().to_vec();
+        frame_bytes.extend_from_slice(&(invalid.len() as u32).to_be_bytes());
+        frame_bytes.extend_from_slice(&now_micros().to_be_bytes());
+        frame_bytes.extend_from_slice(&invalid);
+
+        // Act
+        let mut records = Parser::default().push(Channel::Stdout, &line, None);
+        records.extend(Parser::default().push(Channel::TelemetryLogFd, &frame_bytes, None));
+
+        // Assert
+        assert!(!records.is_empty());
+        assert!(texts(&records).iter().all(|t| t.len() <= MAX_LINE));
     }
 
     #[test]
