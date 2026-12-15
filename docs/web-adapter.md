@@ -4,7 +4,7 @@ Use this setup for ZIP functions on a managed Lambda runtime with the [AWS Lambd
 
 ## Keep the server startup script
 
-Start with a working adapter function. Keep the adapter layer, architecture, handler, web port and readiness check. Choose a [Dash0 release](https://github.com/dash0hq/dash0-lambda-extension/releases) that lists Web Adapter support. Add the layer for the application language and configure its [endpoint and credentials](../README.md#required). The integration tests use Web Adapter 1.1.0 (`LambdaAdapterLayerX86:29`).
+Start with a working adapter function. Keep the adapter layer, architecture, handler, web port and readiness check. Add the [Dash0 layer for your runtime](https://github.com/dash0hq/dash0-lambda-extension/releases/latest) and configure its [endpoint and credentials](../README.md#required). The integration tests use Web Adapter 1.1.0 (`LambdaAdapterLayerX86:29`).
 
 Use the AWS console or infrastructure code for setup and removal. The Dash0 UI can overwrite the adapter's wrapper without configuring its proxy. Set both variables in the **function configuration**:
 

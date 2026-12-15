@@ -268,7 +268,7 @@ The hooks have the same names and signatures as in the [OpenTelemetry Lambda lay
 
 ## AWS Lambda Web Adapter
 
-For ZIP functions on managed runtimes, configure the layers in AWS or your infrastructure code. The Dash0 UI doesn't configure the adapter proxy yet. Use a [Dash0 layer release](https://github.com/dash0hq/dash0-lambda-extension/releases) that lists Web Adapter support and the adapter's default buffered response mode.
+For ZIP functions on managed runtimes, configure the layers in AWS or your infrastructure code. The Dash0 UI doesn't configure the adapter proxy yet. Keep the adapter's default buffered response mode.
 
 Keep the [AWS Lambda Web Adapter layer](https://github.com/aws/aws-lambda-web-adapter) and the existing handler (for example, `run.sh`). Attach the Dash0 layer for your runtime. In addition to the [endpoint and credentials](#required), replace `/opt/bootstrap` with `/opt/wrapper` and set the proxy **on the Lambda function**:
 
