@@ -33,7 +33,7 @@ export default {
       javascript: {
         // Leave `createRequire(...)` to Node. webpack 5.112 rewrites
         // `createRequire(file).resolve(...)` to `(void 0).resolve(...)` (5.104 did not),
-        // which breaks the bare-specifier handler lookup in lambdaHandlerResolution.mjs.
+        // which breaks the bare-specifier handler lookup in distro/src/lambdaHandlerResolution.ts.
         createRequire: false,
       },
     },
