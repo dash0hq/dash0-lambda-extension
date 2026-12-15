@@ -39,6 +39,7 @@ macro_rules! in_both_modes {
 in_both_modes!(
     registers_and_subscribes_to_platform_and_function_telemetry,
     successful_invocation_exports_a_root_span_timed_by_lambda,
+    web_adapter_connects_the_application_to_the_lambda_handler,
     report_values_become_faas_metrics,
     late_report_is_attributed_to_its_own_invocation,
     handler_error_is_forwarded_unchanged_to_lambda,
@@ -231,6 +232,84 @@ async fn successful_invocation_exports_a_root_span_timed_by_lambda(mode: Mode) {
     let handler = sandbox.dash0.span_named("handler");
     assert_eq!(handler.trace_id, root.trace_id);
     assert_eq!(handler.parent_span_id, root.span_id);
+}
+
+async fn web_adapter_connects_the_application_to_the_lambda_handler(mode: Mode) {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+
+    let sandbox = LambdaSandbox::start_with_env(
+        mode,
+        &[
+            ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/wrapper"),
+            ("_DASH0_WEB_ADAPTER", "true"),
+        ],
+    )
+    .await;
+    let mut invocation = Invocation::new("web-1").with_trace_header(TRACE_HEADER);
+    let trace = "11111111111111111111111111111111";
+    let caller = "2222222222222222";
+    invocation.payload = serde_json::json!({
+        "httpMethod":"GET", "path":"/probe", "requestContext":{},
+        "headers":{"Traceparent":format!("00-{trace}-{caller}-01"), "host":"example.org"},
+        "multiValueHeaders":{"traceparent":[format!("00-{trace}-{caller}-01")]}
+    })
+    .to_string();
+    let started = LambdaTime::now();
+    sandbox.lambda.invoke_runtime_first(&invocation);
+    let event = sandbox.function.next().await;
+    sandbox.lambda.deliver_invoke_to_extension(&invocation);
+    let body: serde_json::Value = serde_json::from_str(&event.body).unwrap();
+    let context = body["headers"]["traceparent"].as_str().unwrap();
+    assert_eq!(body["multiValueHeaders"]["traceparent"][0], context);
+    assert!(body["headers"].get("Traceparent").is_none());
+    assert_eq!(body["headers"]["host"], "example.org");
+
+    // The app sends a normal HTTP server span without a faas.invocation_id.
+    let app = Span {
+        name: "GET /probe".into(),
+        kind: SpanKind::Server as i32,
+        trace_id: hex::decode(trace).unwrap(),
+        span_id: vec![3; 8],
+        parent_span_id: hex::decode(context.split('-').nth(2).unwrap()).unwrap(),
+        ..Default::default()
+    };
+    sandbox
+        .function
+        .send_spans(ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![app],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        })
+        .await;
+    sandbox
+        .function
+        .respond("web-1", r#"{"statusCode":200}"#)
+        .await;
+    sandbox
+        .lambda
+        .send_telemetry(vec![
+            platform_start("web-1", started),
+            runtime_done_success("web-1", started.plus_ms(50), 50.0),
+        ])
+        .await;
+    sandbox.lambda.wait_for_extension_to_finish().await;
+    let root = sandbox.dash0.span_named(FUNCTION_NAME);
+    let handler = sandbox.dash0.span_named("handler");
+    let server = sandbox.dash0.span_named("GET /probe");
+    assert_eq!(hex_id(&root.parent_span_id), caller);
+    assert_eq!(hex_id(&root.trace_id), trace);
+    assert_eq!(handler.trace_id, root.trace_id);
+    assert_eq!(handler.parent_span_id, root.span_id);
+    assert_eq!(
+        context,
+        format!("00-{trace}-{}-01", hex_id(&handler.span_id))
+    );
+    assert_eq!(server.parent_span_id, handler.span_id);
 }
 
 async fn report_values_become_faas_metrics(mode: Mode) {

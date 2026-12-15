@@ -5,7 +5,7 @@ import {register} from "module";
 import {resolveLambdaHandler} from "./lambdaHandlerResolution.mjs";
 import {chooseHandlerWrapperByArity} from "./lambdaHandlerArity.mjs";
 
-try {
+function registerLambdaHandler(tracerProvider, meterProvider) {
 
 // When esbuild bundles ESM to CJS format, it defines exports using non-configurable
 // accessor descriptors. OpenTelemetry's shimmer then fails with "Cannot redefine property"
@@ -63,8 +63,6 @@ try {
         return originalOnRequire.call(this, module, makeExportsConfigurable(exports), name, basedir);
     };
 
-    const {tracerProvider, meterProvider} = await dash0.init;
-
     // Passing the meter provider makes the instrumentation force-flush it at handler exit.
     registerInstrumentations({
         instrumentations: [
@@ -73,6 +71,14 @@ try {
         tracerProvider,
         meterProvider
     });
+}
+
+try {
+    const {tracerProvider, meterProvider} = await dash0.init;
+    // With the Web Adapter, _HANDLER names a startup script, not a JS export.
+    if (process.env._DASH0_WEB_ADAPTER !== 'true') {
+        registerLambdaHandler(tracerProvider, meterProvider);
+    }
 
     if (Number(process.versions.node.split('.')[0]) >= 26) {
         // Node.js 26 deprecates module.register() (DEP0205). Use the synchronous

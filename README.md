@@ -13,6 +13,7 @@ An extension for capturing observability data from AWS Lambda invocations and sh
 - [Manual Instrumentation](#manual-instrumentation)
 - [Extend Instrumentation](#extend-instrumentation)
   - [Node.js](#nodejs)
+- [AWS Lambda Web Adapter](#aws-lambda-web-adapter)
 - [Enrichment Attributes](#enrichment-attributes)
   - [Span Attributes](#span-attributes)
   - [Log Attributes](#log-attributes)
@@ -63,7 +64,7 @@ The extension layers are published to the following AWS regions:
 
 ### Required
 
-* `AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper` - This environment variable must be set in order to enable tracing. If this environment variable will not be set, only logs will be collected.
+* `AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper` enables tracing on managed runtimes. If your function uses the [AWS Lambda Web Adapter](#aws-lambda-web-adapter), also configure the adapter's Runtime API proxy.
 
 * `DASH0_ENDPOINT` - The integration endpoint for you organization in Dash0, i.e. `https://ingress.eu-west-1.aws.dash0.com:4318`.
 
@@ -264,6 +265,23 @@ The hooks have the same names and signatures as in the [OpenTelemetry Lambda lay
 - The upstream layer passes empty `spanProcessors` and `readers`, so hooks written for it add their own OTLP exporter. With this layer, that exporter sends a second copy to its own endpoint: by default `localhost:4318`, where nothing listens, so it only logs export errors. Remove it and keep the defaults, which already export to the extension.
 - The upstream layer marks both hooks as deprecated in favor of `configureSdk`. This layer doesn't support `configureSdk`, or upstream's other hooks.
 
+
+## AWS Lambda Web Adapter
+
+For ZIP functions on managed runtimes, configure the layers in AWS or your infrastructure code. The Dash0 UI doesn't configure the adapter proxy yet. Use a [Dash0 layer release](https://github.com/dash0hq/dash0-lambda-extension/releases) that lists Web Adapter support and the adapter's default buffered response mode.
+
+Keep the [AWS Lambda Web Adapter layer](https://github.com/aws/aws-lambda-web-adapter) and the existing handler (for example, `run.sh`). Attach the Dash0 layer for your runtime. In addition to the [endpoint and credentials](#required), replace `/opt/bootstrap` with `/opt/wrapper` and set the proxy **on the Lambda function**:
+
+```bash
+AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper
+AWS_LWA_LAMBDA_RUNTIME_API_PROXY=127.0.0.1:9009
+```
+
+Dash0 detects the adapter, loads the Node.js preload, Python startup hook or Java agent, then runs `/opt/bootstrap`. Keep the environment intact in your startup script. The [manual layer](#manual-instrumentation) requires your own application SDK.
+
+If application spans are missing, check that the wrapper is `/opt/wrapper`, not `/opt/bootstrap`. If invocation details are missing, check the proxy setting. The adapter runs in a separate process, so setting it in `run.sh` is too late. `AWS_LWA_PORT` is the web server's port, not the proxy port.
+
+See [Web Adapter troubleshooting](docs/web-adapter.md) for startup examples, trace checks, and how to remove Dash0 without breaking the server.
 
 ## Enrichment Attributes
 

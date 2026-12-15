@@ -102,7 +102,7 @@ pub fn resolve_headers(json_val: &Value) -> Option<&Value> {
 /// Looks up a single header value, tolerating both the string-valued
 /// (`headers`) and array-valued (`multiValueHeaders`) shapes. ALB lower-cases
 /// request header names, but the match is case-insensitive regardless.
-fn header_str<'a>(headers: Option<&'a Value>, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: Option<&'a Value>, name: &str) -> Option<&'a str> {
     let obj = headers?.as_object()?;
     let value = obj.get(name).or_else(|| {
         obj.iter()

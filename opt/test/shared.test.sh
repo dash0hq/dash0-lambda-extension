@@ -295,6 +295,49 @@ for wrapper in "$SCRIPT_DIR"/../{node,python,java,manual}/wrapper; do
     "setup_otel_env" "$(cat "$wrapper")"
 done
 
+# Stage the ZIP layers in a private directory, without writing to /opt.
+layer="$(mktemp -d)"
+trap 'rm -rf "$layer"; rm -f "$STDERR_FILE"' EXIT
+mkdir "$layer/extensions"
+sed "s|/opt/|$layer/|g; s|/tmp/dash0_env_vars|$layer/env|g" "$SHARED_SH" > "$layer/shared.sh"
+printf '#!/bin/bash\nexec "$LAMBDA_TASK_ROOT/$_HANDLER"\n' > "$layer/bootstrap"
+cp /usr/bin/env "$layer/start.sh"
+chmod +x "$layer/bootstrap"
+
+run_wrapper() {
+  local runtime="$1"
+  shift
+  sed "s|/opt/|$layer/|g" "$SCRIPT_DIR/../$runtime/wrapper" > "$layer/wrapper"
+  env -i PATH="$PATH" LAMBDA_TASK_ROOT="$layer" _HANDLER=start.sh "$@" \
+    bash "$layer/wrapper" printf '%s' 'normal runtime'
+}
+
+assert_eq "an unrelated bootstrap does not replace the runtime" "normal runtime" "$(run_wrapper node)"
+ln -s /bin/true "$layer/extensions/lambda-adapter"
+sed "s|/opt/|$layer/|g" "$SCRIPT_DIR/../entrypoint" > "$layer/entrypoint"
+ln -s /usr/bin/env "$layer/dash0_$(uname -m)"
+output="$(env -i PATH="$PATH" DASH0_LISTENER_PORT=9012 bash "$layer/entrypoint" 2>&1)"
+assert_contains "extension detects the adapter independently" '_DASH0_WEB_ADAPTER=true' "$output"
+assert_contains "suggests the instrumentation wrapper" "AWS_LAMBDA_EXEC_WRAPPER=$layer/wrapper" "$output"
+assert_contains "suggests the configured listener" 'AWS_LWA_LAMBDA_RUNTIME_API_PROXY=127.0.0.1:9012' "$output"
+output="$(env -i PATH="$PATH" DASH0_DISABLE_TELEMETRY_TRACES=true bash "$layer/entrypoint" 2>&1)"
+assert_eq "logs-only mode needs no proxy or wrapper" '' "$(grep -F '[DASH0]' <<< "$output")"
+
+for runtime in node python java manual; do
+  output="$(run_wrapper "$runtime")"
+  assert_contains "$runtime starts the original adapter script" '_HANDLER=start.sh' "$output"
+  assert_contains "$runtime keeps the Dash0 setup" 'AWS_LAMBDA_RUNTIME_API=127.0.0.1:9009' "$output"
+  assert_eq "$runtime uses the handler traceparent" 'OTEL_PROPAGATORS=tracecontext,baggage' "$(grep '^OTEL_PROPAGATORS=' <<< "$output")"
+  case "$runtime" in
+    node) assert_contains "preloads the Node distro" "--import \"$layer/init.mjs\"" "$output" ;;
+    python) assert_contains "preloads the Python distro" "PYTHONPATH=$layer/python/dash0_opentelemetry/web_adapter:" "$output" ;;
+    java) assert_contains "preloads the Java agent" "-javaagent:$layer/java/lib/dash0-opentelemetry.jar" "$output" ;;
+  esac
+  output="$(run_wrapper "$runtime" DASH0_DISABLE_AUTO_INSTRUMENTATION=true)"
+  assert_contains "$runtime still launches with instrumentation off" '_HANDLER=start.sh' "$output"
+  assert_eq "$runtime honors the opt-out" '' "$(grep -E '^(NODE_OPTIONS|PYTHONPATH|JAVA_TOOL_OPTIONS)=' <<< "$output")"
+done
+
 echo
 echo "$((tests - failures))/$tests passed"
 [[ $failures -eq 0 ]]

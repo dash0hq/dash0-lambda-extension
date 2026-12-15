@@ -66,7 +66,9 @@ async fn finish_responded_invocation() {
     let Some(id) = responded else {
         return;
     };
-    if EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
+    // A web server exports asynchronously after sending its HTTP response.
+    // Keep the Telemetry API buffering window for those spans.
+    if crate::config::user::is_web_adapter() || EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
         return;
     }
     crate::otlp::flusher::invocation_finished();
@@ -295,7 +297,8 @@ pub async fn invocation_response_proxy(
             });
         }
 
-        if is_auto_instrumented_disabled() {
+        // The adapter runs an instrumented HTTP server, not a Lambda handler.
+        if crate::config::user::is_web_adapter() || is_auto_instrumented_disabled() {
             if let Some(trace) =
                 build_synthetic_trace(&id, None, Some(return_payload.as_str()), &Vec::new(), None)
             {
@@ -380,6 +383,66 @@ async fn forward_to_runtime_api(
     }
 }
 
+/// The adapter forwards these headers to the instrumented web server. Make
+/// its SERVER span a child of the handler we build on /response. Only change
+/// the forwarded copy, never the event captured for telemetry.
+fn web_adapter_event(id: &str, body: &[u8], xray: Option<&str>) -> Option<Bytes> {
+    use crate::otlp::http_attributes::{detect_http_event, header_str, resolve_headers};
+    use crate::otlp::span_link_extractor::{parse_amzn_trace_id, parse_traceparent};
+    use crate::util::parsers::{get_span_id_from_invocation_id, get_trace_id_from_invocation_id};
+    use serde_json::{json, Value};
+
+    let mut event: Value = serde_json::from_slice(body).ok()?;
+    detect_http_event(&event)?;
+    let upstream = header_str(resolve_headers(&event), "traceparent")
+        .filter(|s| s.starts_with("00-") && s.len() == 55)
+        .and_then(|s| {
+            let (trace, parent) = parse_traceparent(s)?;
+            let flags = u8::from_str_radix(s.rsplit('-').next()?, 16).ok()?;
+            Some((trace, parent, flags))
+        })
+        .filter(|(trace, parent, _)| trace != &[0; 16] && parent != &[0; 8]);
+    let (trace, parent, flags) = match upstream {
+        Some((trace, parent, flags)) => (trace, Some(hex::encode(parent)), flags),
+        None => match xray.and_then(parse_amzn_trace_id) {
+            Some((trace, parent, sampled)) => (
+                trace,
+                (sampled || crate::config::user::is_xray_traces_enabled())
+                    .then(|| hex::encode(parent)),
+                1,
+            ),
+            None => (get_trace_id_from_invocation_id(id), None, 1),
+        },
+    };
+    let trace = hex::encode(trace);
+    let span = hex::encode(get_span_id_from_invocation_id(id));
+    let context = format!("00-{trace}-{span}-{flags:02x}");
+    if resolve_headers(&event).is_none() {
+        event["headers"] = json!({});
+    }
+    for field in ["headers", "multiValueHeaders"] {
+        if let Some(headers) = event.get_mut(field).and_then(Value::as_object_mut) {
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("traceparent"));
+            headers.insert(
+                "traceparent".into(),
+                if field == "headers" {
+                    json!(context)
+                } else {
+                    json!([context])
+                },
+            );
+        }
+    }
+    invocation_entry::get_or_create_root_span_id(id);
+    invocation_entry::update(id, |entry| {
+        entry.trace_id = Some(trace);
+        entry.span_id = Some(span);
+        entry.parent_span_id = parent;
+        entry.sampled = flags & 1 != 0;
+    });
+    serde_json::to_vec(&event).ok().map(Bytes::from)
+}
+
 async fn validate_and_mangle_next_event(
     _aws_request_id: Arc<String>,
     response: Response<Incoming>,
@@ -423,7 +486,17 @@ async fn validate_and_mangle_next_event(
         }
     });
 
-    // Reconstruct the response with the same parts and body
+    if crate::config::user::is_web_adapter() && !is_auto_instrumented_disabled() {
+        let xray = parts
+            .headers
+            .get("lambda-runtime-trace-id")
+            .and_then(|h| h.to_str().ok());
+        if let Some(event) = web_adapter_event(&_aws_request_id, &body_bytes, xray) {
+            let mut parts = parts;
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+            return Ok(Response::from_parts(parts, full_body(event)));
+        }
+    }
     let response = Response::from_parts(parts, full_body(body_bytes));
 
     Ok(response)

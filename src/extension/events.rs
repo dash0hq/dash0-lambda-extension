@@ -54,6 +54,11 @@ fn handle_invoke_event(json: &serde_json::Value) {
             // carries it for debugging.
             state::invocation_entry::update(request_id, |entry| {
                 entry.x_amzn_trace_id = Some(trace_value.to_string());
+                // The adapter may already have received the HTTP trace context
+                // through /next before the extension receives INVOKE.
+                if crate::config::user::is_web_adapter() && entry.trace_id.is_some() {
+                    return;
+                }
                 if let Some((trace_id_bytes, parent_span_id_bytes, sampled)) = parsed {
                     let parent_span_id = hex::encode(&parent_span_id_bytes);
                     entry.trace_id = Some(hex::encode(&trace_id_bytes));

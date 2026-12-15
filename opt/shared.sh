@@ -1,7 +1,25 @@
 #!/bin/bash
 
+# The wrapper and extension run in separate processes. Both must agree that
+# this is the ZIP adapter before treating the handler as a startup script.
+detect_web_adapter() {
+  unset _DASH0_WEB_ADAPTER
+  if [[ -x /opt/extensions/lambda-adapter && -x /opt/bootstrap ]]; then
+    export _DASH0_WEB_ADAPTER=true
+  fi
+}
+
 setup_otel_env() {
   export AWS_LAMBDA_RUNTIME_API="127.0.0.1:9009"
+
+  detect_web_adapter
+  if [[ "${_DASH0_WEB_ADAPTER:-}" == true ]]; then
+    # The adapter also forwards Lambda's X-Ray header. It must not override
+    # the handler's traceparent on the HTTP server span.
+    export OTEL_PROPAGATORS="${OTEL_PROPAGATORS:-tracecontext,baggage}"
+    # A web server has no Lambda handler exit hook to flush the span batch.
+    export OTEL_BSP_SCHEDULE_DELAY="${OTEL_BSP_SCHEDULE_DELAY:-5}"
+  fi
 
   LAMBDA_RESOURCE_ATTRIBUTES="cloud.region=$AWS_REGION,cloud.provider=aws,cloud.platform=aws_lambda,faas.name=$AWS_LAMBDA_FUNCTION_NAME,faas.version=$AWS_LAMBDA_FUNCTION_VERSION,faas.instance=$AWS_LAMBDA_LOG_STREAM_NAME";
 
@@ -34,6 +52,13 @@ setup_otel_env() {
 
   map_masking_env
   setup_log_tee
+}
+
+start_runtime() {
+  if [[ "${_DASH0_WEB_ADAPTER:-}" == true ]]; then
+    exec /opt/bootstrap "$@"
+  fi
+  exec "$@"
 }
 
 # DASH0_NEXT log tee: send the runtime's log channels through the extension, which forwards

@@ -632,14 +632,16 @@ class ManualStack extends cdk.NestedStack {
 
 const GO_BUILD_COMMAND = 'CGO_ENABLED=0 go build -trimpath -tags lambda.norpc -o';
 
-function createGoCode(sourceDir: string, architecture: lambda.Architecture): lambda.Code {
+function createGoCode(sourceDir: string, architecture: lambda.Architecture, webAdapter = false): lambda.Code {
   const goArch = architecture === lambda.Architecture.ARM_64 ? 'arm64' : 'amd64';
+  const binary = webAdapter ? 'server' : 'bootstrap';
+  const target = webAdapter ? './web-adapter' : '.';
   return lambda.Code.fromAsset(sourceDir, {
     assetHashType: cdk.AssetHashType.OUTPUT,
     bundling: {
       image: cdk.DockerImage.fromRegistry('public.ecr.aws/docker/library/golang:1.26'),
       environment: { GOOS: 'linux', GOARCH: goArch, GOCACHE: '/tmp/go-cache', GOPATH: '/tmp/go' },
-      command: ['bash', '-c', `${GO_BUILD_COMMAND} /asset-output/bootstrap .`],
+      command: ['bash', '-c', `${GO_BUILD_COMMAND} /asset-output/${binary} ${target}`],
       local: {
         tryBundle(outputDir: string) {
           try {
@@ -647,7 +649,7 @@ function createGoCode(sourceDir: string, architecture: lambda.Architecture): lam
           } catch {
             return false;
           }
-          execSync(`${GO_BUILD_COMMAND} ${path.join(outputDir, 'bootstrap')} .`, {
+          execSync(`${GO_BUILD_COMMAND} "${path.join(outputDir, binary)}" ${target}`, {
             cwd: sourceDir,
             env: { ...process.env, GOOS: 'linux', GOARCH: goArch },
             stdio: 'inherit',
@@ -761,6 +763,48 @@ export class IntegrationTestsStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
     dash0TokenSecret.grantRead(role);
+
+    const adapter = lambda.LayerVersion.fromLayerVersionArn(this, 'WebAdapter',
+      `arn:aws:lambda:${this.region}:753240598075:layer:LambdaAdapterLayerX86:29`);
+    const webDir = path.join(__dirname, '../lambdas/web-adapter');
+    const architecture = lambda.Architecture.X86_64;
+    for (const [language, runtime, layer, code] of [
+      ['node', lambda.Runtime.NODEJS_22_X, nodeLayer, lambda.Code.fromAsset(path.join(webDir, 'node'))],
+      ['python', lambda.Runtime.PYTHON_3_12, pythonLayer, lambda.Code.fromAsset(path.join(webDir, 'python'), {
+        bundling: {
+          image: lambda.Runtime.PYTHON_3_12.bundlingImage,
+          command: ['bash', '-c', 'pip install -r requirements.txt -t /asset-output && cp server.py run.sh /asset-output/'],
+        },
+      })],
+      ['java', lambda.Runtime.JAVA_21, javaLayer, lambda.Code.fromAsset(path.join(webDir, 'java'), {
+        bundling: {
+          image: lambda.Runtime.JAVA_21.bundlingImage,
+          command: ['bash', '-c', 'javac -d /asset-output Server.java && cp run.sh /asset-output/'],
+        },
+      })],
+      // A managed runtime runs /opt/wrapper. On provided.al2023 the function's
+      // bootstrap would bypass both the wrapper and the adapter bootstrap.
+      ['go', lambda.Runtime.NODEJS_22_X, manualLayer,
+        createGoCode(path.join(__dirname, '../lambdas/go-manual'), architecture, true)],
+    ] as const) {
+      const functionName = `${prefix}web-adapter-${language}`;
+      new lambda.Function(this, functionName, {
+        functionName, runtime, architecture, code, role,
+        handler: language === 'go' ? 'server' : 'run.sh',
+        memorySize: 2048,
+        timeout: cdk.Duration.seconds(30),
+        layers: [adapter, layer],
+        logGroup: sharedLogGroup,
+        environment: {
+          AWS_LAMBDA_EXEC_WRAPPER: '/opt/wrapper',
+          AWS_LWA_LAMBDA_RUNTIME_API_PROXY: '127.0.0.1:9009',
+          AWS_LWA_READINESS_CHECK_PROTOCOL: 'tcp',
+          DASH0_TOKEN_SECRET_ARN: dash0TokenSecret.secretArn,
+          DASH0_DATASET: 'lambda-extension-tests',
+          DASH0_ENDPOINT: 'https://ingress.eu-west-1.aws.dash0-dev.com:4318',
+        },
+      });
+    }
 
     new PythonStack(this, 'PythonStack', {
       role,

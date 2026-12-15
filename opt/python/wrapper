@@ -15,11 +15,14 @@ if { [ -z "$DASH0_DISABLE_AUTO_INSTRUMENTATION" ] || [ "${DASH0_DISABLE_AUTO_INS
   export PYTHONPATH="$LAMBDA_LAYER_SITE_PACKAGES:$LAMBDA_LAYER_PKGS_DIR:$PYTHONPATH";
   export PYTHONPATH="$LAMBDA_RUNTIME_DIR:$PYTHONPATH";
 
-  export ORIG_HANDLER=$_HANDLER;
-  export _HANDLER="otel_wrapper.lambda_handler";
-
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ "${_DASH0_WEB_ADAPTER:-}" == true ]]; then
+    # The adapter needs the original executable name, not a Python handler.
+    export PYTHONPATH="/opt/python/dash0_opentelemetry/web_adapter:$PYTHONPATH"
+  else
+    export ORIG_HANDLER=$_HANDLER
+    export _HANDLER="otel_wrapper.lambda_handler"
+  fi
 fi
 
 
-exec "${args[@]}"
+start_runtime "${args[@]}"
