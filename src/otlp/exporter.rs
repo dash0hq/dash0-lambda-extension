@@ -215,7 +215,7 @@ fn build_telemetry_request(logs: Vec<TelemetryLog>) -> Option<Vec<u8>> {
 
     let resource_logs = ResourceLogs {
         resource: Some(opentelemetry_proto::tonic::resource::v1::Resource {
-            attributes: lambda_resource_attributes(),
+            attributes: get_resources_attributes(),
             dropped_attributes_count: 0,
             ..Default::default()
         }),
@@ -270,7 +270,7 @@ fn build_metrics_request(metrics: Vec<StoredMetric>) -> Option<Vec<u8>> {
         return None;
     }
 
-    let attributes = lambda_resource_attributes();
+    let attributes = get_resources_attributes();
     for rm in combined_resource_metrics.iter_mut() {
         merge_resource_attributes(&mut rm.resource, &attributes);
     }
@@ -294,7 +294,7 @@ fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
         return None;
     }
 
-    let attributes = lambda_resource_attributes();
+    let attributes = get_resources_attributes();
     for rl in combined_resource_logs.iter_mut() {
         merge_resource_attributes(&mut rl.resource, &attributes);
     }
@@ -327,7 +327,8 @@ fn _build_traces_request(traces: Vec<StoredTrace>) -> Option<Vec<u8>> {
         return None;
     }
 
-    let attributes = lambda_resource_attributes();
+    let mut attributes = get_resources_attributes();
+    merge_missing_attributes(&mut attributes, &crate::state::global::get_env_var_attrs());
     for rs in combined_resource_spans.iter_mut() {
         merge_resource_attributes(&mut rs.resource, &attributes);
     }
@@ -528,15 +529,6 @@ fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(3));
     encoder.write_all(body)?;
     encoder.finish()
-}
-
-/// The resource attributes every signal leaving the extension carries: the ones
-/// the extension puts on its own telemetry, plus the function's environment
-/// variables as `process.environment_variable.*`.
-fn lambda_resource_attributes() -> Vec<KeyValue> {
-    let mut attributes = get_resources_attributes();
-    merge_missing_attributes(&mut attributes, &crate::state::global::get_env_var_attrs());
-    attributes
 }
 
 /// Adds the Lambda resource attributes to a resource received from user code.
@@ -1122,6 +1114,7 @@ mod tests {
     }
 
     const FUNCTION_ARN: &str = "arn:aws:lambda:eu-west-1:123456789012:function:my-fn";
+    const ENV_KEY: &str = "process.environment_variable.MY_SETTING";
 
     fn assert_enriched(resource: &Option<Resource>) {
         assert_eq!(
@@ -1131,10 +1124,6 @@ mod tests {
         assert_eq!(
             attribute_values(resource, "cloud.account.id"),
             vec!["123456789012"]
-        );
-        assert_eq!(
-            attribute_values(resource, "process.environment_variable.MY_SETTING"),
-            vec!["on"]
         );
         // The SDK's own values win, and no key appears twice.
         assert_eq!(
@@ -1209,6 +1198,9 @@ mod tests {
 
         let decoded = ExportMetricsServiceRequest::decode(encoded.as_slice()).unwrap();
         assert_enriched(&decoded.resource_metrics[0].resource);
+        for metrics in &decoded.resource_metrics {
+            assert!(attribute_values(&metrics.resource, ENV_KEY).is_empty());
+        }
         let bare = &decoded.resource_metrics[1].resource;
         assert_eq!(attribute_values(bare, "cloud.platform"), vec!["aws_lambda"]);
         assert_eq!(
@@ -1241,6 +1233,32 @@ mod tests {
 
         let decoded = ExportLogsServiceRequest::decode(encoded.as_slice()).unwrap();
         assert_enriched(&decoded.resource_logs[0].resource);
+        assert!(attribute_values(&decoded.resource_logs[0].resource, ENV_KEY).is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_telemetry_logs_keep_lambda_identity_without_environment_variables() {
+        set_up_lambda_state();
+        let log = TelemetryLog {
+            time: "2023-10-26T12:00:00.000Z".to_string(),
+            r#type: "function".to_string(),
+            record: serde_json::json!("Hello World"),
+            invocation_id: None,
+            trace_id: None,
+            span_id: None,
+            custom_attributes: vec![],
+        };
+        let encoded = build_telemetry_request(vec![log]).expect("request should build");
+        tear_down_lambda_state();
+
+        let decoded = ExportLogsServiceRequest::decode(encoded.as_slice()).unwrap();
+        let resource = &decoded.resource_logs[0].resource;
+        assert_eq!(
+            attribute_values(resource, "cloud.resource_id"),
+            vec![FUNCTION_ARN]
+        );
+        assert!(attribute_values(resource, ENV_KEY).is_empty());
     }
 
     #[test]
@@ -1269,5 +1287,9 @@ mod tests {
 
         let decoded = ExportTraceServiceRequest::decode(encoded.as_slice()).unwrap();
         assert_enriched(&decoded.resource_spans[0].resource);
+        assert_eq!(
+            attribute_values(&decoded.resource_spans[0].resource, ENV_KEY),
+            vec!["on"]
+        );
     }
 }
