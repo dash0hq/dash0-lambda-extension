@@ -301,8 +301,8 @@ trap 'rm -rf "$layer"; rm -f "$STDERR_FILE"' EXIT
 mkdir "$layer/extensions"
 sed "s|/opt/|$layer/|g; s|/tmp/dash0_env_vars|$layer/env|g" "$SHARED_SH" > "$layer/shared.sh"
 printf '#!/bin/bash\nexec "$LAMBDA_TASK_ROOT/$_HANDLER"\n' > "$layer/bootstrap"
-cp /usr/bin/env "$layer/start.sh"
-chmod +x "$layer/bootstrap"
+printf '#!/bin/bash\nexec /usr/bin/env\n' > "$layer/start.sh"
+chmod +x "$layer/bootstrap" "$layer/start.sh"
 
 run_wrapper() {
   local runtime="$1"
@@ -315,7 +315,7 @@ run_wrapper() {
 assert_eq "an unrelated bootstrap does not replace the runtime" "normal runtime" "$(run_wrapper node)"
 ln -s /bin/true "$layer/extensions/lambda-adapter"
 sed "s|/opt/|$layer/|g" "$SCRIPT_DIR/../entrypoint" > "$layer/entrypoint"
-ln -s /usr/bin/env "$layer/dash0_$(uname -m)"
+ln -s "$layer/start.sh" "$layer/dash0_$(uname -m)"
 output="$(env -i PATH="$PATH" DASH0_LISTENER_PORT=9012 bash "$layer/entrypoint" 2>&1)"
 assert_contains "extension detects the adapter independently" '_DASH0_WEB_ADAPTER=true' "$output"
 assert_contains "suggests the instrumentation wrapper" "AWS_LAMBDA_EXEC_WRAPPER=$layer/wrapper" "$output"
