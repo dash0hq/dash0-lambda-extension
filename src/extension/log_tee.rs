@@ -2129,7 +2129,15 @@ pub(crate) mod tests {
         if !alone() {
             return run_alone(
                 "a_flood_of_empty_lines_takes_no_more_memory_than_the_buffer_allows",
-                &[("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "256")],
+                &[
+                    ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "256"),
+                    // The mimalloc options opt/entrypoint sets on Lambda. With
+                    // mimalloc's defaults this flood peaks near 70 MB.
+                    ("MIMALLOC_ALLOW_THP", "0"),
+                    ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
+                    ("MIMALLOC_PURGE_DELAY", "0"),
+                    ("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1"),
+                ],
             );
         }
         // Arrange: a 256 MB function (a 25.6 MB buffer), and 1 MiB of empty
