@@ -13,6 +13,12 @@ LAMBDA_LAYER_MARKER_JAVA := .lambda-layer-java
 LAMBDA_LAYER_MARKER_MANUAL := .lambda-layer-manual
 CARGO_FEATURES :=
 PYTHON_DEPS_IMAGE := dash0-python-deps
+LAYER_VERSION ?= auto
+LAYERS_TOOL := node tools/layers/src/layers.ts
+# The layer markers list these last, after their zip. The tool's node_modules is
+# order-only: `npm ci` before running the tool's tests rewrites it, and that must
+# not publish the layers again.
+LAYERS_TOOL_DEPS := tools/layers/package-lock.json $(wildcard tools/layers/src/*.ts) integration-tests/runtimes.ts | tools/layers/node_modules/.package-lock.json
 LAYER_DESCRIPTION := Send traces, metrics, and logs from AWS Lambda to Dash0. Built on OpenTelemetry and AWS Lambda Extensions API.
 
 # Docker/ECR image settings
@@ -20,13 +26,42 @@ AWS_ACCOUNT_ID := $(shell aws sts get-caller-identity --query Account --output t
 AWS_REGION ?= $(shell aws configure get region)
 ECR_REGISTRY := $(AWS_ACCOUNT_ID).dkr.ecr.$(AWS_REGION).amazonaws.com
 ECR_REPO_PREFIX ?=
-ECR_REPO_PYTHON ?= $(ECR_REPO_PREFIX)dash0-extension-python
-ECR_REPO_NODE ?= $(ECR_REPO_PREFIX)dash0-extension-node
-ECR_REPO_JAVA ?= $(ECR_REPO_PREFIX)dash0-extension-java
-DOCKER_IMAGE_PYTHON := $(ECR_REGISTRY)/$(ECR_REPO_PYTHON)
-DOCKER_IMAGE_NODE := $(ECR_REGISTRY)/$(ECR_REPO_NODE)
-DOCKER_IMAGE_JAVA := $(ECR_REGISTRY)/$(ECR_REPO_JAVA)
+
+# ECR_PUBLIC=true pushes to the ECR Public registry of the current account, which
+# customers pull from without AWS credentials. The default is the private,
+# regional registry that PR builds and the integration tests use.
+ECR_PUBLIC ?= false
+# No default: a shared alias would let a dev build overwrite the released tags.
+ECR_PUBLIC_ALIAS ?=
+# ECR Public is one global registry whose API exists only in us-east-1.
+ECR_PUBLIC_REGION := us-east-1
+
+ifeq ($(ECR_PUBLIC),true)
+  ifeq ($(strip $(ECR_PUBLIC_ALIAS)),)
+    $(error ECR_PUBLIC=true requires ECR_PUBLIC_ALIAS, the registry alias shown by `aws ecr-public describe-registries --region us-east-1`)
+  endif
+  DOCKER_REGISTRY := public.ecr.aws/$(ECR_PUBLIC_ALIAS)
+  ECR_REPO_PYTHON ?= $(ECR_REPO_PREFIX)extension-python
+  ECR_REPO_NODE ?= $(ECR_REPO_PREFIX)extension-node
+  ECR_REPO_JAVA ?= $(ECR_REPO_PREFIX)extension-java
+  ECR_CLI := aws ecr-public --region $(ECR_PUBLIC_REGION)
+  ECR_LOGIN_REGISTRY := public.ecr.aws
+else
+  DOCKER_REGISTRY := $(ECR_REGISTRY)
+  ECR_REPO_PYTHON ?= $(ECR_REPO_PREFIX)dash0-extension-python
+  ECR_REPO_NODE ?= $(ECR_REPO_PREFIX)dash0-extension-node
+  ECR_REPO_JAVA ?= $(ECR_REPO_PREFIX)dash0-extension-java
+  ECR_CLI := aws ecr --region $(AWS_REGION)
+  ECR_LOGIN_REGISTRY := $(ECR_REGISTRY)
+endif
+
+DOCKER_IMAGE_PYTHON := $(DOCKER_REGISTRY)/$(ECR_REPO_PYTHON)
+DOCKER_IMAGE_NODE := $(DOCKER_REGISTRY)/$(ECR_REPO_NODE)
+DOCKER_IMAGE_JAVA := $(DOCKER_REGISTRY)/$(ECR_REPO_JAVA)
 VERSION ?= latest
+# Space-separated tags that one build pushes, for example "v32 latest".
+IMAGE_TAGS ?= $(VERSION)
+image_tag_flags = $(foreach tag,$(IMAGE_TAGS),-t $(1):$(tag))
 
 #-- current-condition vars
 # Check if Docker is available or running-- needed by `cargo cross`.
@@ -93,7 +128,7 @@ build/$(ZIP_NAME_PYTHON): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint 
 	@cd build/stage-python && zip -r ../$(ZIP_NAME_PYTHON) *
 
 
-build/$(ZIP_NAME_NODE): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint opt/shared.sh opt/node/package.json opt/node/wrapper opt/node/webpack.config.mjs opt/node/init.mjs opt/node/lambdaHandlerResolution.mjs $(NODE_DISTRO_SRC)
+build/$(ZIP_NAME_NODE): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint opt/shared.sh opt/node/package.json opt/node/wrapper opt/node/webpack.config.mjs opt/node/init.mjs opt/node/lambdaHandlerResolution.mjs opt/node/lambdaHandlerArity.mjs $(NODE_DISTRO_SRC)
 	@echo Building Node.js layer
 	@rm -f build/$(ZIP_NAME_NODE)
 	@rm -rf build/stage-node
@@ -113,8 +148,7 @@ build/$(ZIP_NAME_NODE): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint op
 	@cp -r opt/node/node_modules/module-details-from-path build/stage-node/node_modules/
 	@cp -r opt/node/node_modules/debug build/stage-node/node_modules/
 	@cp -r opt/node/node_modules/ms build/stage-node/node_modules/
-	@cp -r opt/node/node_modules/acorn build/stage-node/node_modules/
-	@cp -r opt/node/node_modules/acorn-import-attributes build/stage-node/node_modules/ 2>/dev/null || true
+	@cp -r opt/node/node_modules/es-module-lexer build/stage-node/node_modules/
 	@cp -r opt/node/node_modules/cjs-module-lexer build/stage-node/node_modules/
 	@git rev-parse HEAD > build/stage-node/dash0_git_hash
 	@cd build/stage-node && zip -r ../$(ZIP_NAME_NODE) *
@@ -158,6 +192,11 @@ build/$(ZIP_NAME_MANUAL): build/dash0_x86_64 build/dash0_aarch64 opt/entrypoint 
 	@cd build/stage-manual && zip -r ../$(ZIP_NAME_MANUAL) *
 
 
+# Publishing runs with the release role's AWS credentials in the environment, so
+# the dependencies' install scripts must not run. The tool needs none of them.
+tools/layers/node_modules/.package-lock.json: tools/layers/package-lock.json
+	@cd tools/layers && npm ci --ignore-scripts --no-audit --no-fund
+
 python: $(LAMBDA_LAYER_MARKER_PYTHON)
 
 node: $(LAMBDA_LAYER_MARKER_NODE)
@@ -166,44 +205,20 @@ java: $(LAMBDA_LAYER_MARKER_JAVA)
 
 manual: $(LAMBDA_LAYER_MARKER_MANUAL)
 
-$(LAMBDA_LAYER_MARKER_PYTHON): build/$(ZIP_NAME_PYTHON)
-	@echo "Publishing Lambda Extension to layer \"$(LAYER_NAME_PYTHON)\""
-	@LAYER_VERSION=$$(aws lambda publish-layer-version --layer-name $(LAYER_NAME_PYTHON) --zip-file fileb://build/$(ZIP_NAME_PYTHON) \
-		--description "$(LAYER_DESCRIPTION)" \
-		--compatible-architectures x86_64 arm64 --no-cli-pager --query Version --output text) && \
-		echo "Making $(LAYER_NAME_PYTHON) version $$LAYER_VERSION public" && \
-		aws lambda add-layer-version-permission --layer-name $(LAYER_NAME_PYTHON) --version-number $$LAYER_VERSION \
-		--statement-id public --action lambda:GetLayerVersion --principal "*" --no-cli-pager
+$(LAMBDA_LAYER_MARKER_PYTHON): build/$(ZIP_NAME_PYTHON) $(LAYERS_TOOL_DEPS)
+	@$(LAYERS_TOOL) publish python $(LAYER_NAME_PYTHON) build/$(ZIP_NAME_PYTHON) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_PYTHON)
 
-$(LAMBDA_LAYER_MARKER_NODE): build/$(ZIP_NAME_NODE)
-	@echo "Publishing Lambda Extension to layer \"$(LAYER_NAME_NODE)\""
-	@LAYER_VERSION=$$(aws lambda publish-layer-version --layer-name $(LAYER_NAME_NODE) --zip-file fileb://build/$(ZIP_NAME_NODE) \
-		--description "$(LAYER_DESCRIPTION)" \
-		--compatible-architectures x86_64 arm64 --no-cli-pager --query Version --output text) && \
-		echo "Making $(LAYER_NAME_NODE) version $$LAYER_VERSION public" && \
-		aws lambda add-layer-version-permission --layer-name $(LAYER_NAME_NODE) --version-number $$LAYER_VERSION \
-		--statement-id public --action lambda:GetLayerVersion --principal "*" --no-cli-pager
+$(LAMBDA_LAYER_MARKER_NODE): build/$(ZIP_NAME_NODE) $(LAYERS_TOOL_DEPS)
+	@$(LAYERS_TOOL) publish node $(LAYER_NAME_NODE) build/$(ZIP_NAME_NODE) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_NODE)
 
-$(LAMBDA_LAYER_MARKER_JAVA): build/$(ZIP_NAME_JAVA)
-	@echo "Publishing Lambda Extension to layer \"$(LAYER_NAME_JAVA)\""
-	@LAYER_VERSION=$$(aws lambda publish-layer-version --layer-name $(LAYER_NAME_JAVA) --zip-file fileb://build/$(ZIP_NAME_JAVA) \
-		--description "$(LAYER_DESCRIPTION)" \
-		--compatible-architectures x86_64 arm64 --no-cli-pager --query Version --output text) && \
-		echo "Making $(LAYER_NAME_JAVA) version $$LAYER_VERSION public" && \
-		aws lambda add-layer-version-permission --layer-name $(LAYER_NAME_JAVA) --version-number $$LAYER_VERSION \
-		--statement-id public --action lambda:GetLayerVersion --principal "*" --no-cli-pager
+$(LAMBDA_LAYER_MARKER_JAVA): build/$(ZIP_NAME_JAVA) $(LAYERS_TOOL_DEPS)
+	@$(LAYERS_TOOL) publish java $(LAYER_NAME_JAVA) build/$(ZIP_NAME_JAVA) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_JAVA)
 
-$(LAMBDA_LAYER_MARKER_MANUAL): build/$(ZIP_NAME_MANUAL)
-	@echo "Publishing Lambda Extension to layer \"$(LAYER_NAME_MANUAL)\""
-	@LAYER_VERSION=$$(aws lambda publish-layer-version --layer-name $(LAYER_NAME_MANUAL) --zip-file fileb://build/$(ZIP_NAME_MANUAL) \
-		--description "$(LAYER_DESCRIPTION)" \
-		--compatible-architectures x86_64 arm64 --no-cli-pager --query Version --output text) && \
-		echo "Making $(LAYER_NAME_MANUAL) version $$LAYER_VERSION public" && \
-		aws lambda add-layer-version-permission --layer-name $(LAYER_NAME_MANUAL) --version-number $$LAYER_VERSION \
-		--statement-id public --action lambda:GetLayerVersion --principal "*" --no-cli-pager
+$(LAMBDA_LAYER_MARKER_MANUAL): build/$(ZIP_NAME_MANUAL) $(LAYERS_TOOL_DEPS)
+	@$(LAYERS_TOOL) publish manual $(LAYER_NAME_MANUAL) build/$(ZIP_NAME_MANUAL) --description "$(LAYER_DESCRIPTION)" --version "$(LAYER_VERSION)" --region "$(AWS_REGION)"
 	@touch $(LAMBDA_LAYER_MARKER_MANUAL)
 
 
@@ -229,20 +244,20 @@ ensure-buildx:
 		docker buildx create --name $(BUILDX_BUILDER) --use --bootstrap
 
 # Build and push Docker image for Python extension to ECR
-# Usage: make docker-python VERSION=1.0.0
+# Usage: make docker-python VERSION=1.0.0, or IMAGE_TAGS="v32 latest" for several tags
 docker-python: build/dash0_x86_64 build/dash0_aarch64 build/python ensure-buildx
-	@echo "Creating ECR repository $(ECR_REPO_PYTHON) if it doesn't exist..."
-	@aws ecr describe-repositories --repository-names $(ECR_REPO_PYTHON) 2>/dev/null || \
-		aws ecr create-repository --repository-name $(ECR_REPO_PYTHON) --no-cli-pager
-	@echo "Logging in to ECR..."
-	@aws ecr get-login-password --region $(AWS_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
-	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_PYTHON):$(VERSION)"
+	@echo "Creating repository $(ECR_REPO_PYTHON) on $(ECR_LOGIN_REGISTRY) if it doesn't exist..."
+	@$(ECR_CLI) describe-repositories --repository-names $(ECR_REPO_PYTHON) >/dev/null 2>&1 || \
+		$(ECR_CLI) create-repository --repository-name $(ECR_REPO_PYTHON) --no-cli-pager
+	@echo "Logging in to $(ECR_LOGIN_REGISTRY)..."
+	@$(ECR_CLI) get-login-password | docker login --username AWS --password-stdin $(ECR_LOGIN_REGISTRY)
+	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_PYTHON) with tags: $(IMAGE_TAGS)"
 	@git rev-parse HEAD > build/dash0_git_hash
 	@docker buildx build --builder $(BUILDX_BUILDER) --platform linux/amd64,linux/arm64 \
-		-f opt/docker/Dockerfile.python -t $(DOCKER_IMAGE_PYTHON):$(VERSION) --push .
+		-f opt/docker/Dockerfile.python $(call image_tag_flags,$(DOCKER_IMAGE_PYTHON)) --push .
 	@echo ""
 	@echo "Usage in your Dockerfile:"
-	@echo "  COPY --from=$(DOCKER_IMAGE_PYTHON):$(VERSION) /opt /opt"
+	@echo "  COPY --from=$(DOCKER_IMAGE_PYTHON):$(firstword $(IMAGE_TAGS)) /opt /opt"
 	@echo "  ENV AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper"
 
 # Build and push Docker image for Node.js extension to ECR
@@ -251,33 +266,33 @@ docker-node: build/dash0_x86_64 build/dash0_aarch64 ensure-buildx
 	@echo "Building Node.js SDK..."
 	@bash opt/node/scripts/build-aws-sdk-tarball.sh
 	@cd opt/node && npm install && npm run build
-	@echo "Creating ECR repository $(ECR_REPO_NODE) if it doesn't exist..."
-	@aws ecr describe-repositories --repository-names $(ECR_REPO_NODE) 2>/dev/null || \
-		aws ecr create-repository --repository-name $(ECR_REPO_NODE) --no-cli-pager
-	@echo "Logging in to ECR..."
-	@aws ecr get-login-password --region $(AWS_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
-	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_NODE):$(VERSION)"
+	@echo "Creating repository $(ECR_REPO_NODE) on $(ECR_LOGIN_REGISTRY) if it doesn't exist..."
+	@$(ECR_CLI) describe-repositories --repository-names $(ECR_REPO_NODE) >/dev/null 2>&1 || \
+		$(ECR_CLI) create-repository --repository-name $(ECR_REPO_NODE) --no-cli-pager
+	@echo "Logging in to $(ECR_LOGIN_REGISTRY)..."
+	@$(ECR_CLI) get-login-password | docker login --username AWS --password-stdin $(ECR_LOGIN_REGISTRY)
+	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_NODE) with tags: $(IMAGE_TAGS)"
 	@git rev-parse HEAD > build/dash0_git_hash
 	@docker buildx build --builder $(BUILDX_BUILDER) --platform linux/amd64,linux/arm64 \
-		-f opt/docker/Dockerfile.node -t $(DOCKER_IMAGE_NODE):$(VERSION) --push .
+		-f opt/docker/Dockerfile.node $(call image_tag_flags,$(DOCKER_IMAGE_NODE)) --push .
 	@echo ""
 	@echo "Usage in your Dockerfile:"
-	@echo "  COPY --from=$(DOCKER_IMAGE_NODE):$(VERSION) /opt /opt"
+	@echo "  COPY --from=$(DOCKER_IMAGE_NODE):$(firstword $(IMAGE_TAGS)) /opt /opt"
 	@echo "  ENV AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper"
 
 # Build and push Docker image for Java extension to ECR
 # Usage: make docker-java VERSION=1.0.0
 docker-java: build/dash0_x86_64 build/dash0_aarch64 $(JAVA_DISTRO_JAR) ensure-buildx
-	@echo "Creating ECR repository $(ECR_REPO_JAVA) if it doesn't exist..."
-	@aws ecr describe-repositories --repository-names $(ECR_REPO_JAVA) 2>/dev/null || \
-		aws ecr create-repository --repository-name $(ECR_REPO_JAVA) --no-cli-pager
-	@echo "Logging in to ECR..."
-	@aws ecr get-login-password --region $(AWS_REGION) | docker login --username AWS --password-stdin $(ECR_REGISTRY)
-	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_JAVA):$(VERSION)"
+	@echo "Creating repository $(ECR_REPO_JAVA) on $(ECR_LOGIN_REGISTRY) if it doesn't exist..."
+	@$(ECR_CLI) describe-repositories --repository-names $(ECR_REPO_JAVA) >/dev/null 2>&1 || \
+		$(ECR_CLI) create-repository --repository-name $(ECR_REPO_JAVA) --no-cli-pager
+	@echo "Logging in to $(ECR_LOGIN_REGISTRY)..."
+	@$(ECR_CLI) get-login-password | docker login --username AWS --password-stdin $(ECR_LOGIN_REGISTRY)
+	@echo "Building and pushing multi-platform Docker image $(DOCKER_IMAGE_JAVA) with tags: $(IMAGE_TAGS)"
 	@git rev-parse HEAD > build/dash0_git_hash
 	@docker buildx build --builder $(BUILDX_BUILDER) --platform linux/amd64,linux/arm64 \
-		-f opt/docker/Dockerfile.java -t $(DOCKER_IMAGE_JAVA):$(VERSION) --push .
+		-f opt/docker/Dockerfile.java $(call image_tag_flags,$(DOCKER_IMAGE_JAVA)) --push .
 	@echo ""
 	@echo "Usage in your Dockerfile:"
-	@echo "  COPY --from=$(DOCKER_IMAGE_JAVA):$(VERSION) /opt /opt"
+	@echo "  COPY --from=$(DOCKER_IMAGE_JAVA):$(firstword $(IMAGE_TAGS)) /opt /opt"
 	@echo "  ENV AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper"

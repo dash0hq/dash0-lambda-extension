@@ -1,3 +1,4 @@
+use crate::extension::log_tee::{LOG_TEE_DROPPED, LOG_TEE_STOPPED};
 use crate::state::invocation_data::TelemetryLog;
 use crate::state::invocation_entry;
 use chrono::DateTime;
@@ -92,10 +93,53 @@ fn format_platform_runtime_done_message(
     format!("END RequestId: {}", request_id)
 }
 
+/// Formats a platform.logsDropped record, which Lambda sends when it dropped
+/// function logs because a Telemetry API subscriber could not keep up.
+fn format_platform_logs_dropped_message(
+    record: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let count = |key: &str| record.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let reason = record.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    format!(
+        "Lambda dropped {} log records ({} bytes): {}",
+        count("droppedRecords"),
+        count("droppedBytes"),
+        reason
+    )
+}
+
+/// Formats the log tee's report that a channel stopped copying.
+fn format_log_tee_stopped_message(record: &serde_json::Map<String, serde_json::Value>) -> String {
+    let channel = match record.get("channel").and_then(|v| v.as_str()) {
+        Some("log_fd") => "the log fd",
+        Some(channel) => channel,
+        None => "a channel",
+    };
+    format!(
+        "Log tee stopped copying {}: function logs from this channel are missing from Dash0 until the execution environment is recycled",
+        channel
+    )
+}
+
+/// Formats the log tee's report that it dropped copies during an invocation,
+/// like a platform.logsDropped record.
+fn format_log_tee_dropped_message(record: &serde_json::Map<String, serde_json::Value>) -> String {
+    let bytes = record
+        .get("droppedBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    format!(
+        "{} bytes of function logs were not exported to Dash0 because the extension fell behind; CloudWatch has them",
+        bytes
+    )
+}
+
 /// Attempts to parse a Node.js Lambda log message into its severity and body.
 /// Node.js Lambda logs follow the format:
 ///   <ISO-8601 timestamp>\t<UUID request-id>\t<SEVERITY>\t<message>
 /// e.g.: 2026-03-02T11:53:38.040Z\tf0ae1bc7-ae4b-4317-abf9-3a562e3127ef\tINFO\tresponse.statusCode: 201
+/// During init there is no request yet, and the runtime writes `-` (nodejs24.x and later)
+/// or `undefined` (earlier runtimes) in its place.
 /// Returns (severity, body) when the prefix matches, otherwise None.
 fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     use once_cell::sync::Lazy;
@@ -116,7 +160,7 @@ fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     if !TIMESTAMP_RE.is_match(timestamp) {
         return None;
     }
-    if !REQUEST_ID_RE.is_match(request_id) {
+    if !matches!(request_id, "-" | "undefined") && !REQUEST_ID_RE.is_match(request_id) {
         return None;
     }
     if severity.is_empty() {
@@ -129,6 +173,7 @@ fn parse_node_lambda_log_message(message: &str) -> Option<(&str, &str)> {
 /// Python Lambda logs (default AWS_LAMBDA_LOG_FORMAT=TEXT) follow the format:
 ///   [LEVEL]\t<ISO-8601 timestamp>\t<request-id>\t<message>
 /// e.g.: [INFO]\t2026-03-02T11:53:38.040Z\tf0ae1bc7-ae4b-4317-abf9-3a562e3127ef\tsomething happened
+/// During init there is no request yet, and the runtime leaves the request id empty.
 /// Returns (severity, body) when the prefix matches, otherwise None.
 fn parse_python_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     use once_cell::sync::Lazy;
@@ -151,7 +196,7 @@ fn parse_python_lambda_log_message(message: &str) -> Option<(&str, &str)> {
     if !TIMESTAMP_RE.is_match(timestamp) {
         return None;
     }
-    if !REQUEST_ID_RE.is_match(request_id) {
+    if !request_id.is_empty() && !REQUEST_ID_RE.is_match(request_id) {
         return None;
     }
     Some((severity, body))
@@ -286,8 +331,21 @@ pub fn build_payload_log(
     })
 }
 
+/// Hex trace and span IDs as OTLP bytes; all zeros when absent or invalid.
+fn decode_ids(trace_id: Option<&str>, span_id: Option<&str>) -> (Vec<u8>, Vec<u8>) {
+    let decode = |hex_id: Option<&str>, len: usize| {
+        hex_id
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|id| id.len() == len)
+            .unwrap_or_else(|| vec![0u8; len])
+    };
+    (decode(trace_id, 16), decode(span_id, 8))
+}
+
 pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
-    let mut log_records = Vec::new();
+    let mut log_records = Vec::with_capacity(logs.len());
+    // The decoded IDs of the invocation the previous line belonged to.
+    let mut invocation_ids: Option<(String, (Vec<u8>, Vec<u8>))> = None;
     for log in logs {
         // Determine the log body based on log type
         let body_message = if log.r#type == "function" {
@@ -313,6 +371,24 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             // Handle platform.runtimeDone logs
             if let serde_json::Value::Object(record) = &log.record {
                 Some(format_platform_runtime_done_message(record))
+            } else {
+                None
+            }
+        } else if log.r#type == "platform.logsDropped" {
+            if let serde_json::Value::Object(record) = &log.record {
+                Some(format_platform_logs_dropped_message(record))
+            } else {
+                None
+            }
+        } else if log.r#type == LOG_TEE_STOPPED {
+            if let serde_json::Value::Object(record) = &log.record {
+                Some(format_log_tee_stopped_message(record))
+            } else {
+                None
+            }
+        } else if log.r#type == LOG_TEE_DROPPED {
+            if let serde_json::Value::Object(record) = &log.record {
+                Some(format_log_tee_dropped_message(record))
             } else {
                 None
             }
@@ -363,27 +439,23 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             });
 
             // Use trace/span IDs from the log entry itself if present,
-            // otherwise fall back to looking them up from the invocation entry.
-            let (tid_opt, sid_opt) = if log.trace_id.is_some() || log.span_id.is_some() {
-                (log.trace_id.clone(), log.span_id.clone())
+            // otherwise fall back to looking them up from the invocation entry,
+            // once per run of lines of the same invocation.
+            (trace_id, span_id) = if log.trace_id.is_some() || log.span_id.is_some() {
+                decode_ids(log.trace_id.as_deref(), log.span_id.as_deref())
             } else {
-                invocation_entry::get_trace_span_ids_for_logs(invocation_id).unwrap_or((None, None))
+                match &invocation_ids {
+                    Some((id, ids)) if id == invocation_id => ids.clone(),
+                    _ => {
+                        let (tid, sid) =
+                            invocation_entry::get_trace_span_ids_for_logs(invocation_id)
+                                .unwrap_or((None, None));
+                        let ids = decode_ids(tid.as_deref(), sid.as_deref());
+                        invocation_ids = Some((invocation_id.clone(), ids.clone()));
+                        ids
+                    }
+                }
             };
-
-            if let Some(ref tid_hex) = tid_opt {
-                if let Ok(tid) = hex::decode(tid_hex) {
-                    if tid.len() == 16 {
-                        trace_id = tid;
-                    }
-                }
-            }
-            if let Some(ref sid_hex) = sid_opt {
-                if let Ok(sid) = hex::decode(sid_hex) {
-                    if sid.len() == 8 {
-                        span_id = sid;
-                    }
-                }
-            }
         }
 
         for (key, value) in &log.custom_attributes {
@@ -399,12 +471,41 @@ pub fn map_logs_to_otlp(logs: &[TelemetryLog]) -> Vec<LogRecord> {
             });
         }
 
+        // The log tee's reports carry what they are about as attributes.
+        if let serde_json::Value::Object(record) = &log.record {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            let attribute =
+                |key: &str, value: Value| opentelemetry_proto::tonic::common::v1::KeyValue {
+                    key: key.to_string(),
+                    value: Some(AnyValue { value: Some(value) }),
+                };
+            if log.r#type == LOG_TEE_STOPPED {
+                if let Some(channel) = record.get("channel").and_then(|v| v.as_str()) {
+                    attributes.push(attribute(
+                        crate::otlp::attributes::DASH0_FAAS_LOG_CHANNEL,
+                        Value::StringValue(channel.to_string()),
+                    ));
+                }
+            } else if log.r#type == LOG_TEE_DROPPED {
+                if let Some(bytes) = record.get("droppedBytes").and_then(|v| v.as_i64()) {
+                    attributes.push(attribute(
+                        crate::otlp::attributes::DASH0_FAAS_LOG_DROPPED_BYTES,
+                        Value::IntValue(bytes),
+                    ));
+                }
+            }
+        }
+
         // Platform logs and dash0_payload logs are synthetic entries emitted by the
         // extension itself, so INFO is accurate for them. For actual user log
         // lines, only set a severity when we could parse one from the message;
         // otherwise leave it unset (UNSPECIFIED / empty text) rather than
         // guessing INFO.
-        let severity: Option<String> = if is_platform_log || is_dash0_payload_log {
+        let severity: Option<String> = if log.r#type == LOG_TEE_STOPPED {
+            Some("ERROR".to_string())
+        } else if log.r#type == "platform.logsDropped" || log.r#type == LOG_TEE_DROPPED {
+            Some("WARN".to_string())
+        } else if is_platform_log || is_dash0_payload_log {
             Some("INFO".to_string())
         } else if let Some((sev, body)) = parse_node_lambda_log_message(&body_message)
             .or_else(|| parse_python_lambda_log_message(&body_message))
@@ -592,6 +693,38 @@ mod tests {
 
         let result = map_logs_to_otlp(&logs);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_map_logs_platform_logs_dropped_is_a_warning() {
+        let logs = vec![TelemetryLog {
+            time: "2026-11-27T19:59:39.786Z".to_string(),
+            r#type: "platform.logsDropped".to_string(),
+            record: json!({
+                "reason": "Some logs were dropped because the downstream consumer is slower than the logs production rate",
+                "droppedRecords": 1201,
+                "droppedBytes": 1230848
+            }),
+            invocation_id: Some("inv-flood".to_string()),
+            trace_id: None,
+            span_id: None,
+            custom_attributes: vec![],
+        }];
+
+        let result = map_logs_to_otlp(&logs);
+
+        assert_eq!(result.len(), 1);
+        let log = &result[0];
+        assert_eq!(
+            get_string_value(&log.body).unwrap(),
+            "Lambda dropped 1201 log records (1230848 bytes): Some logs were dropped because the downstream consumer is slower than the logs production rate"
+        );
+        assert_eq!(log.severity_number, 13);
+        assert_eq!(log.severity_text, "WARN");
+        assert_eq!(
+            get_string_value(&log.attributes[0].value),
+            Some("inv-flood".to_string())
+        );
     }
 
     #[test]
@@ -1262,9 +1395,24 @@ mod tests {
             ),
             None
         );
+        // Init phase: no request yet, nodejs24.x writes `-`, earlier runtimes `undefined`
+        assert_eq!(
+            parse_node_lambda_log_message(
+                "2026-11-19T08:12:01.123Z\t-\tERROR\t{\"msg\":\"config missing\"}\n"
+            ),
+            Some(("ERROR", "{\"msg\":\"config missing\"}\n"))
+        );
+        assert_eq!(
+            parse_node_lambda_log_message("2026-11-19T08:12:01.123Z\tundefined\tWARN\tmsg"),
+            Some(("WARN", "msg"))
+        );
         // Invalid request ID format
         assert_eq!(
             parse_node_lambda_log_message("2026-03-02T11:53:38.040Z\tnot-a-uuid\tINFO\tmsg"),
+            None
+        );
+        assert_eq!(
+            parse_node_lambda_log_message("2026-03-02T11:53:38.040Z\t--\tINFO\tmsg"),
             None
         );
         // Uppercase hex in request ID should not match
@@ -1334,7 +1482,18 @@ mod tests {
             ),
             None
         );
+        // Init phase: no request yet, the runtime leaves the request id empty
+        assert_eq!(
+            parse_python_lambda_log_message(
+                "[ERROR]\t2026-12-07T11:16:19.631Z\t\tmodule-scope error"
+            ),
+            Some(("ERROR", "module-scope error"))
+        );
         // Invalid request ID format
+        assert_eq!(
+            parse_python_lambda_log_message("[INFO]\t2026-03-02T11:53:38.040Z\t-\tmsg"),
+            None
+        );
         assert_eq!(
             parse_python_lambda_log_message("[INFO]\t2026-03-02T11:53:38.040Z\tnot-a-uuid\tmsg"),
             None

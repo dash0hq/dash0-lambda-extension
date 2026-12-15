@@ -10,19 +10,164 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use tokio::sync::Mutex;
 
 use crate::config::{get_dash0_dataset, request_retries, request_timeout_ms};
+use crate::extension::log_tee::PendingLogs;
 use crate::otlp::log_mutations::map_logs_to_otlp;
 use crate::otlp::resources::get_resources_attributes;
 use crate::route::{ReqBody, HTTPS_CLIENT};
 use crate::state::invocation_data::{
-    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace,
+    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace, TelemetryLog,
 };
+use crate::state::invocation_entry::telemetry_log_size;
 use crate::util::parsers::parse_otlp_endpoint;
 
-pub async fn flush_traces() {
+/// Target size for the uncompressed body of one export request. Dash0 ingress
+/// rejects bodies above ~20 MiB (decompressed) with `400 request body too
+/// large`. Decoding also needs temporary memory. Each stream builds and sends
+/// one chunk at a time; an individual oversized item is not split.
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Always acquire FLUSH before EARLY. The background worker releases FLUSH
+/// once it owns its batch, but holds EARLY through the last HTTP retry.
+/// The size is meaningful only while EARLY is held by that worker.
+static FLUSH: Mutex<usize> = Mutex::const_new(0);
+static EARLY: Mutex<()> = Mutex::const_new(());
+/// Only one chunk at a time needs scratch space for decoding and compression.
+static ENCODE: Mutex<()> = Mutex::const_new(());
+
+pub async fn flush(exclude_invocation_id: Option<&str>) {
+    let early_bytes = FLUSH.lock().await;
+    // Preserve serialization for legacy and invocation-start flushes. Under
+    // pressure wait rather than encoding two batches beyond the buffer budget.
+    if !crate::config::is_next() || exclude_invocation_id.is_some() {
+        drop(EARLY.lock().await);
+    }
+    let pending = if exclude_invocation_id.is_none() {
+        PendingLogs::capture()
+    } else {
+        None
+    };
     let traces = crate::state::invocation_entry::take_all_traces();
-    send_traces(traces).await;
+    let logs = crate::state::invocation_entry::take_all_telemetry_logs(exclude_invocation_id);
+    let batch = Batch::take(traces, logs);
+    if EARLY.try_lock().is_err() && *early_bytes + batch.bytes() > crate::config::max_buffer_bytes()
+    {
+        drop(EARLY.lock().await);
+    }
+    batch.send_final(pending).await;
+}
+
+/// Build crash/timeout spans and export under the same lock as ordinary and
+/// background flushes, so invocation completion cannot outrun these exports.
+pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
+    let _guard = FLUSH.lock().await;
+    drop(EARLY.lock().await);
+    let mut traces = crate::state::invocation_entry::take_all_traces();
+    for (invocation_id, error_type) in error_invocation_ids {
+        match crate::otlp::span_mutations::build_synthetic_trace(
+            invocation_id,
+            Some(error_type),
+            None,
+            &traces,
+            None,
+        ) {
+            Some(trace) => {
+                traces.push(trace);
+                if let Some(supp) =
+                    crate::otlp::span_creation::create_supplementary_spans(invocation_id, false)
+                {
+                    traces.push(supp);
+                }
+            }
+            None => tracing::error!(
+                "[{}] Failed to build runtimeDone trace for invocation {}",
+                crate::log_prefix(),
+                invocation_id
+            ),
+        }
+    }
+    let pending = PendingLogs::capture();
+    let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
+    Batch::take(traces, logs).send_final(pending).await;
+}
+
+/// Early flush while the invocation is still running: everything buffered,
+/// except the request with the handler span, which is still changed when the
+/// return value is captured.
+pub async fn flush_while_running() {
+    let mut early_bytes = FLUSH.lock().await;
+    let _early = EARLY.lock().await;
+    // A final flush may have won the lock after the worker woke up.
+    if !crate::otlp::flusher::invocation_running() {
+        return;
+    }
+    let traces = crate::state::invocation_entry::take_flushable_traces();
+    let mut ids: Vec<&String> = traces
+        .iter()
+        .filter_map(|t| t.invocation_ids.first())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        crate::otlp::span_mutations::remember_flushed_span_ids(id, &traces);
+    }
+    let logs = crate::state::invocation_entry::take_telemetry_logs_while_running(
+        crate::config::flush_threshold_bytes(),
+    );
+    let batch = Batch::take(traces, logs);
+    *early_bytes = batch.bytes();
+    drop(early_bytes);
+    batch.send().await;
+}
+
+struct Batch {
+    traces: Vec<StoredTrace>,
+    logs: Vec<TelemetryLog>,
+    sdk_logs: Vec<StoredLog>,
+    metrics: Vec<StoredMetric>,
+}
+
+impl Batch {
+    fn take(traces: Vec<StoredTrace>, logs: Vec<TelemetryLog>) -> Self {
+        Self {
+            traces,
+            logs,
+            sdk_logs: take_logs(),
+            metrics: take_metrics(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.traces.iter().map(|t| t.body.len()).sum::<usize>()
+            + self.logs.iter().map(telemetry_log_size).sum::<usize>()
+            + self.sdk_logs.iter().map(|l| l.body.len()).sum::<usize>()
+            + self.metrics.iter().map(|m| m.body.len()).sum::<usize>()
+    }
+
+    async fn send_final(self, pending: Option<PendingLogs>) {
+        self.send().await;
+        // Lambda can freeze us as soon as this returns, even for an empty batch.
+        // Release both batches' memory before encoding any trailing lines.
+        drop(EARLY.lock().await);
+        if let Some(pending) = pending {
+            // Parsing continued during HTTP requests. Drain once, before the
+            // invocation's trace context is deleted and Lambda can freeze us.
+            pending.finish().await;
+            let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
+            send_telemetry_logs_chunked(logs).await;
+        }
+    }
+
+    async fn send(self) {
+        tokio::join!(
+            send_traces(self.traces),
+            send_otlp_logs(self.sdk_logs),
+            send_telemetry_logs_chunked(self.logs),
+            send_metrics(self.metrics),
+        );
+    }
 }
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -30,23 +175,42 @@ use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequ
 
 use opentelemetry_proto::tonic::logs::v1::{ResourceLogs, ScopeLogs};
 
-pub async fn flush_logs(exclude_invocation_id: Option<&str>) {
-    flush_otlp_logs().await;
-    flush_telemetry_logs(exclude_invocation_id).await;
-    flush_metrics().await;
+/// Splits `items` into consecutive chunks of at most MAX_REQUEST_BYTES. An
+/// item larger than the limit gets a chunk of its own.
+fn chunk_by_size<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0;
+    for item in items {
+        let item_bytes = size(&item);
+        if !current.is_empty() && current_bytes + item_bytes > MAX_REQUEST_BYTES {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes += item_bytes;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
-pub async fn flush_telemetry_logs(exclude_invocation_id: Option<&str>) {
-    let logs = crate::state::invocation_entry::take_all_telemetry_logs(exclude_invocation_id);
-
-    if logs.is_empty() {
-        return;
+async fn send_telemetry_logs_chunked(logs: Vec<TelemetryLog>) {
+    for chunk in chunk_by_size(logs, telemetry_log_size) {
+        send_request("/v1/logs", chunk.len(), "logs", || {
+            build_telemetry_request(chunk)
+        })
+        .await;
     }
+}
 
+fn build_telemetry_request(logs: Vec<TelemetryLog>) -> Option<Vec<u8>> {
     let log_records = map_logs_to_otlp(&logs);
+    drop(logs);
 
     if log_records.is_empty() {
-        return;
+        return None;
     }
 
     let resource_logs = ResourceLogs {
@@ -73,57 +237,25 @@ pub async fn flush_telemetry_logs(exclude_invocation_id: Option<&str>) {
         resource_logs: vec![resource_logs],
     };
 
-    let body = export_request.encode_to_vec();
-
-    let _ = send_request("/v1/logs", hyper::Method::POST, body, logs.len(), "logs").await;
+    Some(export_request.encode_to_vec())
 }
 
-pub async fn flush_otlp_logs() {
-    let logs = take_logs();
-
-    if logs.is_empty() {
-        return;
+async fn send_otlp_logs(logs: Vec<StoredLog>) {
+    for chunk in chunk_by_size(logs, |l| l.body.len()) {
+        send_request("/v1/logs", chunk.len(), "otlp logs", || {
+            build_logs_request(chunk)
+        })
+        .await;
     }
-
-    let log_count = logs.len();
-
-    let body = match build_logs_request(logs) {
-        Some(req) => req,
-        None => return,
-    };
-
-    let _ = send_request(
-        "/v1/logs",
-        hyper::Method::POST,
-        body,
-        log_count,
-        "otlp logs",
-    )
-    .await;
 }
 
-pub async fn flush_metrics() {
-    let metrics = take_metrics();
-
-    if metrics.is_empty() {
-        return;
+async fn send_metrics(metrics: Vec<StoredMetric>) {
+    for chunk in chunk_by_size(metrics, |m| m.body.len()) {
+        send_request("/v1/metrics", chunk.len(), "otlp metrics", || {
+            build_metrics_request(chunk)
+        })
+        .await;
     }
-
-    let metric_count = metrics.len();
-
-    let body = match build_metrics_request(metrics) {
-        Some(req) => req,
-        None => return,
-    };
-
-    let _ = send_request(
-        "/v1/metrics",
-        hyper::Method::POST,
-        body,
-        metric_count,
-        "otlp metrics",
-    )
-    .await;
 }
 
 fn build_metrics_request(metrics: Vec<StoredMetric>) -> Option<Vec<u8>> {
@@ -174,26 +306,13 @@ fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
     Some(combined_export.encode_to_vec())
 }
 
-pub async fn send_traces(traces: Vec<StoredTrace>) {
-    if traces.is_empty() {
-        return;
+async fn send_traces(traces: Vec<StoredTrace>) {
+    for chunk in chunk_by_size(traces, |t| t.body.len()) {
+        send_request("/v1/traces", chunk.len(), "buffered traces", || {
+            _build_traces_request(chunk)
+        })
+        .await;
     }
-
-    let trace_count = traces.len();
-
-    let body = match _build_traces_request(traces) {
-        Some(req) => req,
-        None => return,
-    };
-
-    let _ = send_request(
-        "/v1/traces",
-        hyper::Method::POST,
-        body,
-        trace_count,
-        "buffered traces",
-    )
-    .await;
 }
 
 fn _build_traces_request(traces: Vec<StoredTrace>) -> Option<Vec<u8>> {
@@ -212,6 +331,7 @@ fn _build_traces_request(traces: Vec<StoredTrace>) -> Option<Vec<u8>> {
     for rs in combined_resource_spans.iter_mut() {
         merge_resource_attributes(&mut rs.resource, &attributes);
     }
+    crate::otlp::masking::mask_span_attributes(&mut combined_resource_spans);
 
     let combined_export = ExportTraceServiceRequest {
         resource_spans: combined_resource_spans,
@@ -223,7 +343,7 @@ fn _build_traces_request(traces: Vec<StoredTrace>) -> Option<Vec<u8>> {
 fn _build_otlp_request(
     path: &str,
     method: hyper::Method,
-    body: Vec<u8>,
+    body: Bytes,
     gzip_encoded: bool,
 ) -> Result<Request<ReqBody>, String> {
     let (scheme, authority) =
@@ -282,26 +402,32 @@ fn _build_otlp_request(
     }
 
     builder
-        .body(Full::new(Bytes::from(body)))
+        .body(Full::new(body))
         .map_err(|err| format!("Failed to build request: {}", err))
 }
 
 async fn send_request(
     path: &str,
-    method: hyper::Method,
-    body: Vec<u8>,
     item_count: usize,
     item_type: &str,
-) -> Result<(), ()> {
+    build: impl FnOnce() -> Option<Vec<u8>>,
+) {
     if crate::config::get_dash0_token().is_none() {
-        return Ok(());
+        return;
     }
+    let encoding = ENCODE.lock().await;
+    let Some(body) = build() else {
+        return;
+    };
 
     // Compress once, before the retry loop: re-gzipping the identical payload on
     // every attempt would waste CPU during the post-invocation flush window.
     let gzip_encoded = crate::config::is_compression_enabled();
     let body = if gzip_encoded {
-        match gzip(&body) {
+        let compressed = gzip(&body);
+        // Do not retain the uncompressed chunk while requests/retries await I/O.
+        drop(body);
+        match compressed {
             Ok(compressed) => compressed,
             Err(err) => {
                 tracing::error!(
@@ -310,17 +436,20 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         }
     } else {
         body
     };
+    // Attempts share immutable bytes rather than cloning the payload per retry.
+    let body = Bytes::from(body);
+    drop(encoding);
 
     let max_attempts = request_retries() + 1;
 
     for attempt in 1..=max_attempts {
-        let req = match _build_otlp_request(path, method.clone(), body.clone(), gzip_encoded) {
+        let req = match _build_otlp_request(path, hyper::Method::POST, body.clone(), gzip_encoded) {
             Ok(req) => req,
             Err(err) => {
                 tracing::error!(
@@ -329,7 +458,7 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         };
 
@@ -353,7 +482,7 @@ async fn send_request(
                         start.elapsed().as_millis(),
                         resp.status()
                     );
-                    return Ok(());
+                    return;
                 } else {
                     tracing::error!(
                         "[{}] Error sending {} Non-2xx sending {} in {} ms: status={} (attempt {}/{})",
@@ -390,8 +519,6 @@ async fn send_request(
             }
         }
     }
-
-    Err(())
 }
 
 fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -422,8 +549,14 @@ fn merge_resource_attributes(resource: &mut Option<Resource>, attributes: &[KeyV
 }
 
 fn merge_missing_attributes(target: &mut Vec<KeyValue>, attributes: &[KeyValue]) {
+    // Both sources have unique keys. Only compare against the original target,
+    // otherwise each environment variable scans all the ones just appended.
+    let original_len = target.len();
     for kv in attributes {
-        if !target.iter().any(|existing| existing.key == kv.key) {
+        if !target[..original_len]
+            .iter()
+            .any(|existing| existing.key == kv.key)
+        {
             target.push(kv.clone());
         }
     }
@@ -453,10 +586,169 @@ fn combine_items<S, R>(
 }
 
 #[cfg(test)]
+mod concurrency_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hyper::Method;
     use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
+
+    #[test]
+    fn span_attribute_masking_at_export() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue};
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use opentelemetry_proto::tonic::trace::v1::span::{Event, Link};
+        use opentelemetry_proto::tonic::trace::v1::{ScopeSpans, Span};
+
+        const CHILD: &str = "DASH0_TEST_SPAN_MASK_EXPECTED";
+        if std::env::var(CHILD).is_err() {
+            // Each process gets fresh OnceCells, without changing other tests' environment.
+            for (setting, general, expected) in [
+                (None, None, ""),
+                (Some("false"), None, ""),
+                (Some("true"), None, "0,1,2"),
+                (Some("true"), Some(r#"["^user[.]email$"]"#), "3"),
+                (Some("true"), Some("[]"), ""),
+                (Some(r#"["^user[.]email$"]"#), None, "3"),
+                (Some(r#"["^user[.]email$"]"#), Some(r#"[".*"]"#), "3"),
+                (Some(r#"[".*"]"#), None, "0,1,2,3,4"),
+                (Some("[]"), Some(r#"[".*"]"#), ""),
+                (Some("inherit"), None, ""),
+                (Some("all"), None, ""),
+                (Some("[null]"), None, ""),
+                (Some(r#"[".*password.*", "["]"#), None, ""),
+            ] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "otlp::exporter::tests::span_attribute_masking_at_export",
+                        "--nocapture",
+                    ])
+                    .env_remove("DASH0_MASK_SPAN_ATTRIBUTES")
+                    .env_remove("DASH0_MASK_RULES")
+                    .env_remove("DASH0_MASK_ENV_VARS")
+                    .env(CHILD, expected);
+                if let Some(setting) = setting {
+                    command.env("DASH0_MASK_SPAN_ATTRIBUTES", setting);
+                }
+                if let Some(general) = general {
+                    command.env("DASH0_MASK_RULES", general);
+                }
+                let output = command.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "setting={setting:?}, general={general:?}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+            return;
+        }
+
+        crate::otlp::masking::init_masking_rules();
+        let attributes: Vec<KeyValue> = [
+            ("User.Password", Value::StringValue("secret".into())),
+            ("api_token", Value::IntValue(123)),
+            (
+                "secret.flags",
+                Value::ArrayValue(ArrayValue {
+                    values: vec![AnyValue {
+                        value: Some(Value::BoolValue(true)),
+                    }],
+                }),
+            ),
+            ("user.email", Value::StringValue("alice@example.com".into())),
+            (
+                "custom.data",
+                Value::StringValue(r#"{"password":"visible"}"#.into()),
+            ),
+        ]
+        .into_iter()
+        .map(|(key, value)| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue { value: Some(value) }),
+        })
+        .collect();
+        let span = Span {
+            name: "password-operation".into(),
+            attributes: attributes.clone(),
+            events: vec![Event {
+                attributes: attributes.clone(),
+                ..Default::default()
+            }],
+            links: vec![Link {
+                attributes: attributes.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resource = Resource {
+            attributes: attributes.clone(),
+            ..Default::default()
+        };
+        let scope = ScopeSpans {
+            spans: vec![span.clone(), span.clone()],
+            ..Default::default()
+        };
+        let request = ExportTraceServiceRequest {
+            resource_spans: vec![
+                ResourceSpans {
+                    resource: Some(resource),
+                    scope_spans: vec![scope.clone(), scope],
+                    ..Default::default()
+                };
+                2
+            ],
+        };
+        let mut trace = create_valid_trace(vec!["invocation".into()], 0);
+        trace.body = request.encode_to_vec();
+        let output = _build_traces_request(vec![trace.clone(), trace]).unwrap();
+        let decoded = ExportTraceServiceRequest::decode(output.as_slice()).unwrap();
+        assert_eq!(decoded.resource_spans.len(), 4);
+        println!(
+            "setting={:?}, exported attributes={:?}",
+            std::env::var("DASH0_MASK_SPAN_ATTRIBUTES").ok(),
+            decoded.resource_spans[0].scope_spans[0].spans[0].attributes
+        );
+        let expected = std::env::var(CHILD).unwrap();
+        for resource in decoded.resource_spans {
+            assert!(resource
+                .resource
+                .unwrap()
+                .attributes
+                .starts_with(&attributes));
+            for scope in resource.scope_spans {
+                for actual in scope.spans {
+                    assert_eq!(actual.name, span.name);
+                    assert_eq!(actual.events, span.events);
+                    assert_eq!(actual.links, span.links);
+                    assert_eq!(actual.attributes.len(), attributes.len());
+                    for (index, (actual, original)) in
+                        actual.attributes.iter().zip(&attributes).enumerate()
+                    {
+                        assert_eq!(actual.key, original.key);
+                        if expected
+                            .split(',')
+                            .any(|masked| masked == index.to_string())
+                        {
+                            assert_eq!(
+                                actual.value,
+                                Some(AnyValue {
+                                    value: Some(Value::StringValue("****".into()))
+                                })
+                            );
+                        } else {
+                            assert_eq!(actual, original);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn create_valid_trace(invocation_ids: Vec<String>, resource_spans_count: usize) -> StoredTrace {
         let resource_spans: Vec<ResourceSpans> = (0..resource_spans_count)
@@ -471,6 +763,7 @@ mod tests {
             headers: header::HeaderMap::new(),
             body: export_request.encode_to_vec(),
             invocation_ids,
+            contains_handler_span: false,
         }
     }
 
@@ -481,6 +774,7 @@ mod tests {
             headers: header::HeaderMap::new(),
             body: vec![0xFF, 0xFF, 0xFF], // Invalid protobuf
             invocation_ids,
+            contains_handler_span: false,
         }
     }
 
@@ -590,7 +884,7 @@ mod tests {
         .encode_to_vec();
         let compressed = gzip(&original).expect("gzip should succeed");
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, compressed.clone(), true)
+        let req = _build_otlp_request("/v1/traces", Method::POST, compressed.clone().into(), true)
             .expect("request should build");
 
         // (a) Content-Encoding: gzip is set
@@ -633,7 +927,7 @@ mod tests {
         }
         .encode_to_vec();
 
-        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone(), false)
+        let req = _build_otlp_request("/v1/traces", Method::POST, body.clone().into(), false)
             .expect("request should build");
 
         // No Content-Encoding header when compression is disabled
@@ -649,6 +943,96 @@ mod tests {
         );
         let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_bytes.as_ref(), body.as_slice());
+    }
+
+    /// Regression for a long, high-volume invocation (Java agent posting
+    /// 512-span batches): the flush must split into requests below the ingress
+    /// limit (~20 MiB uncompressed) instead of one merged request, keep every
+    /// span, and an early flush must leave the handler span buffered.
+    #[test]
+    #[serial_test::serial]
+    fn flush_splits_large_invocation_and_keeps_handler_span_pinned() {
+        use crate::state::invocation_entry;
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+        use opentelemetry_proto::tonic::trace::v1::{ScopeSpans, Span};
+
+        let invocation_id = "inv-large";
+        let _ = invocation_entry::take_all_traces();
+
+        let batch = |first: usize| {
+            let spans = (first..first + 512)
+                .map(|i| Span {
+                    span_id: (i as u64).to_be_bytes().to_vec(),
+                    attributes: vec![KeyValue {
+                        key: "url.full".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(Value::StringValue("x".repeat(400))),
+                        }),
+                    }],
+                    ..Default::default()
+                })
+                .collect();
+            ExportTraceServiceRequest {
+                resource_spans: vec![ResourceSpans {
+                    scope_spans: vec![ScopeSpans {
+                        spans,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        };
+        let store = |body: Vec<u8>, contains_handler_span: bool| {
+            invocation_entry::store_trace_by_id(
+                invocation_id,
+                StoredTrace {
+                    method: Method::POST,
+                    path_and_query: "/v1/traces".to_string(),
+                    headers: header::HeaderMap::new(),
+                    body,
+                    invocation_ids: vec![invocation_id.to_string()],
+                    contains_handler_span,
+                },
+            )
+        };
+
+        // ~24 MiB of child spans: over the ingress limit as a single request.
+        let batches = 100;
+        for b in 0..batches {
+            store(batch(b * 512), false);
+        }
+        store(batch(1_000_000), true);
+
+        let flushable = invocation_entry::take_flushable_traces();
+        assert_eq!(flushable.len(), batches);
+        let remaining = invocation_entry::take_all_traces();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].contains_handler_span);
+
+        let total: usize = flushable.iter().map(|t| t.body.len()).sum();
+        assert!(total > 20 * 1024 * 1024);
+
+        let mut spans = 0;
+        let chunks = chunk_by_size(flushable, |t| t.body.len());
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            let body = _build_traces_request(chunk).expect("body");
+            assert!(
+                body.len() <= MAX_REQUEST_BYTES,
+                "request of {} bytes",
+                body.len()
+            );
+            spans += ExportTraceServiceRequest::decode(body.as_slice())
+                .unwrap()
+                .resource_spans
+                .iter()
+                .flat_map(|rs| &rs.scope_spans)
+                .map(|ss| ss.spans.len())
+                .sum::<usize>();
+        }
+        assert_eq!(spans, batches * 512);
     }
 
     #[test]
@@ -713,6 +1097,7 @@ mod tests {
     // get_env_var_attrs read into a known shape. Callers must be #[serial].
     fn set_up_lambda_state() {
         crate::state::global::reset_for_tests();
+        crate::otlp::resources::reset_env_vars_file_cache_for_test();
         let _ = std::fs::remove_file("/tmp/dash0_env_vars");
         std::env::remove_var("OTEL_SERVICE_NAME");
         std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
@@ -731,6 +1116,7 @@ mod tests {
 
     fn tear_down_lambda_state() {
         crate::state::global::reset_for_tests();
+        crate::otlp::resources::reset_env_vars_file_cache_for_test();
         std::env::remove_var("AWS_REGION");
         std::env::remove_var("AWS_LAMBDA_FUNCTION_NAME");
     }
@@ -875,6 +1261,7 @@ mod tests {
             headers: header::HeaderMap::new(),
             body,
             invocation_ids: vec!["inv-1".to_string()],
+            contains_handler_span: false,
         };
 
         let encoded = _build_traces_request(vec![trace]).expect("request should build");

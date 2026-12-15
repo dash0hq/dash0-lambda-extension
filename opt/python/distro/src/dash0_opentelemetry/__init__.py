@@ -7,7 +7,6 @@ from typing import Any, Dict, TypeVar
 
 from dash0_opentelemetry.utils.check_dependencies import check_dependency_conflicts
 
-LOG_FORMAT = "#DASH0# - %(asctime)s - %(levelname)s - %(message)s"
 DEFAULT_TIMEOUT_MS = 1000
 MAX_FLUSH_TIMEOUT_MS = 10000  # 10 seconds
 USING_DEFAULT_TIMEOUT_MESSAGE = f"Using default {DEFAULT_TIMEOUT_MS}ms timeout."
@@ -17,19 +16,18 @@ T = TypeVar("T")
 
 def _setup_logger(logger_name: str = "dash0-opentelemetry") -> logging.Logger:
     """
-    This function returns Dash0's logger. The Dash0 logger prints to stderr.
+    This function returns Dash0's logger. Its records propagate to the root
+    logger, where the Lambda runtime has installed its handler before it imports
+    `otel_wrapper`, so they are written like the function's own logs: with a
+    level, timestamp and request id that the extension parses.
     The Dash0 logger is set to INFO by default. If the environment variable
     `DASH0_DISTRO_DEBUG=true` is set, the severity is set to DEBUG.
     """
     _logger = logging.getLogger(logger_name)
-    _logger.propagate = False
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
     if os.environ.get("DASH0_DISTRO_DEBUG", "").lower() == "true":
         _logger.setLevel(logging.DEBUG)
     else:
         _logger.setLevel(logging.INFO)
-    _logger.addHandler(handler)
 
     # Suppress spurious warnings when the application is not running on ECS
     logging.getLogger("opentelemetry.sdk.extension.aws.resource.ecs").setLevel(
@@ -62,6 +60,35 @@ def auto_load(_: Any) -> None:
     # to the init() call at the end of this file.
 
 
+class _GlobalMeterProviderFlush:
+    """
+    Passed to AwsLambdaInstrumentor as its meter provider. The instrumentation
+    calls only `force_flush` on it, at the end of each invocation. That stops
+    its "MeterProvider was missing `force_flush`" warning when no provider is
+    registered: the API's default proxy and no-op providers have nothing to
+    flush. A custom provider without `force_flush` still gets the warning.
+
+    The global provider is looked up on each call, not cached, so a provider
+    the function's code registers after the distro loads is still flushed.
+    """
+
+    def force_flush(self, timeout_millis: float = 10_000) -> bool:
+        from opentelemetry import metrics
+        from opentelemetry.metrics import NoOpMeterProvider
+        # shortcut: private API class, the only way to detect "nothing registered"; recheck on upgrades.
+        from opentelemetry.metrics._internal import _ProxyMeterProvider
+
+        provider = metrics.get_meter_provider()
+        if hasattr(provider, "force_flush"):
+            return provider.force_flush(timeout_millis)
+        if not isinstance(provider, (_ProxyMeterProvider, NoOpMeterProvider)):
+            # Same logger and message as the upstream warning this replaces.
+            logging.getLogger("opentelemetry.instrumentation.aws_lambda").warning(
+                "MeterProvider was missing `force_flush` method. This is necessary in case of a Lambda freeze and would exist in the OTel SDK implementation."
+            )
+        return True
+
+
 def init() -> Dict[str, Any]:
     """Initialize the Dash0 OpenTelemetry distribution."""
 
@@ -92,7 +119,7 @@ def init() -> Dict[str, Any]:
     else:
         activation_mode = "import"
 
-    logger.info(
+    logger.debug(
         f"Loading the Dash0 OpenTelemetry distribution (injection mode: %s)",
         activation_mode,
     )
@@ -149,7 +176,7 @@ def init() -> Dict[str, Any]:
 
     trace.set_tracer_provider(tracer_provider)
 
-    AwsLambdaInstrumentor().instrument()
+    AwsLambdaInstrumentor().instrument(meter_provider=_GlobalMeterProviderFlush())
 
     return {"tracer_provider": tracer_provider}
 

@@ -5,6 +5,7 @@ import type { UndiciRequest, UndiciResponse } from '@opentelemetry/instrumentati
 import { scrubHttpPayload } from '../../tools/payloads';
 import { getSpanAttributeMaxLength, safeExecute } from '../../utils';
 import { TracingInstrumentor } from '../instrumentor';
+import { captureResponseBody } from './responseBody';
 
 function parseRequestHeaders(headers: UndiciRequest['headers']): Record<string, string> {
   const result: Record<string, string> = {};
@@ -26,9 +27,17 @@ function parseRequestHeaders(headers: UndiciRequest['headers']): Record<string, 
   return result;
 }
 
-function parseResponseHeaders(headers: Buffer[]): Record<string, string> {
+function parseResponseHeaders(headers: Buffer[] | Record<string, unknown>): Record<string, string> {
   const result: Record<string, string> = {};
-  if (!Array.isArray(headers)) return result;
+  if (!Array.isArray(headers)) {
+    // Undici 8 (Node 26) publishes HTTP/2 response headers as an object, not a raw array.
+    if (headers && typeof headers === 'object') {
+      for (const [key, value] of Object.entries(headers)) {
+        result[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
+      }
+    }
+    return result;
+  }
   for (let i = 0; i < headers.length - 1; i += 2) {
     result[headers[i].toString().toLowerCase()] = headers[i + 1].toString();
   }
@@ -125,10 +134,12 @@ export default class Dash0UndiciInstrumentation extends TracingInstrumentor<Undi
 
       responseHook(
         span: Span,
-        { response }: { request: UndiciRequest; response: UndiciResponse }
+        { request, response }: { request: UndiciRequest; response: UndiciResponse }
       ) {
         safeExecute(() => {
           const headers = parseResponseHeaders(response.headers);
+          // Capture has its own no-throw, no-logging boundary.
+          captureResponseBody(request, span, headers);
           span.setAttribute(
             'http.response.headers',
             CommonUtils.payloadStringify(

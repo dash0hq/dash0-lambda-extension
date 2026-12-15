@@ -9,6 +9,7 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as path from 'path';
+import { execSync } from 'child_process';
 import { PythonTracingScenariosStack, createPythonCode } from './python-tracing-scenarios-stack';
 import { NodeTracingScenariosStack } from './node-tracing-scenarios-stack';
 import { JavaTracingScenariosStack } from './java-tracing-scenarios-stack';
@@ -57,7 +58,16 @@ function createLambdas(
 ) {
   const latestRuntime = runtimes[runtimes.length - 1];
   for (const runtime of runtimes) {
-    for (const architecture of [lambda.Architecture.X86_64, lambda.Architecture.ARM_64]) {
+    const variants = [
+      { architecture: lambda.Architecture.X86_64, label: lambda.Architecture.X86_64.name, next: false },
+      { architecture: lambda.Architecture.ARM_64, label: lambda.Architecture.ARM_64.name, next: false },
+    ];
+    if (runtime === latestRuntime) {
+      // DASH0_NEXT preview: the latest runtime once more on x86_64, with the flag on.
+      // "next" takes the architecture's place in the name to stay within 64 characters.
+      variants.push({ architecture: lambda.Architecture.X86_64, label: "next", next: true });
+    }
+    for (const { architecture, label, next } of variants) {
       for (const invocationEnd of ["true", "false"]) {
         for (const traced of ["true", "false"]) {
           for (const scenario of ["success", "timeout", "outofmemory", "importerror", "exception"]) {
@@ -79,6 +89,9 @@ function createLambdas(
               DASH0_EXTENSION_LOG_LEVEL: "info",
               DASH0_SEND_ON_INVOCATION_END: invocationEnd,
             };
+            if (next) {
+              environment["DASH0_NEXT"] = "true";
+            }
             if (useSecretManager) {
               environment["DASH0_TOKEN_SECRET_ARN"] = overrides!.dash0TokenSecretArn!;
             } else {
@@ -95,10 +108,11 @@ function createLambdas(
               environment["MASKED_FIELD"] = 'sensitive information';
             }
 
-            const functionName = `${prefix}${runtimeName}-${scenario}-${traced}-invocation-end-${invocationEnd}-${architecture.name}`;
+            const functionName = `${prefix}${runtimeName}-${scenario}-${traced}-invocation-end-${invocationEnd}-${label}`;
             const handler = overrides?.handler ?? `${scenario}.handler`;
             const code = overrides?.code ?? lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node'));
-            const memorySize = overrides?.memorySize ?? 128;
+            // DASH0_NEXT needs at least 256 MB (see README).
+            const memorySize = overrides?.memorySize ?? (next ? 256 : 128);
 
             // Python 3.14 + the dash0 distribution's import graph is slow enough that
             // Lambda's recovery init (phase=invoke) can't run to completion within the
@@ -129,6 +143,46 @@ function createLambdas(
       }
     }
   }
+}
+
+/**
+ * A function that runs about 4 s with DASH0_FLUSH_INTERVAL=1000, so the
+ * extension flushes logs while the invocation is still running.
+ * OTEL_BSP_SCHEDULE_DELAY makes the distro export the child span early.
+ */
+function createEarlyFlushLambda(
+    scope: Construct,
+    props: SubStackProps,
+    name: string,
+    runtime: lambda.Runtime,
+    options: { handler: string; code: lambda.Code; memorySize: number; xray?: lambda.Tracing },
+): lambda.Function {
+  const environment: Record<string, string> = {
+    AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+    DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+    DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+    DASH0_EXTENSION_LOG_LEVEL: "info",
+    DASH0_FLUSH_INTERVAL: "1000",
+    OTEL_BSP_SCHEDULE_DELAY: "200",
+  };
+  if (options.xray) {
+    environment["DASH0_XRAY_TRACES_ENABLED"] = "true";
+  }
+  return new lambda.Function(scope, name, {
+    functionName: `${props.prefix}${name}`,
+    runtime,
+    memorySize: options.memorySize,
+    handler: options.handler,
+    architecture: lambda.Architecture.X86_64,
+    timeout: cdk.Duration.seconds(30),
+    code: options.code,
+    layers: [props.layer],
+    role: props.role,
+    environment,
+    tracing: options.xray,
+    logGroup: props.logGroup,
+    loggingFormat: lambda.LoggingFormat.TEXT,
+  });
 }
 
 class PythonStack extends cdk.NestedStack {
@@ -262,6 +316,29 @@ class NodeStack extends cdk.NestedStack {
       dash0TokenSecretArn: props.dash0TokenSecretArn,
     });
 
+    const latestNode = runtimes[runtimes.length - 1];
+    const latestNodeName = latestNode.name.replace(/\./g, '-');
+    const nodeCode = lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node'));
+    createEarlyFlushLambda(this, props, `early-flush-${latestNodeName}`, latestNode, {
+      handler: 'early_flush.handler', code: nodeCode, memorySize: 128,
+    });
+    createEarlyFlushLambda(this, props, `early-flush-xray-${latestNodeName}`, latestNode, {
+      handler: 'early_flush.handler', code: nodeCode, memorySize: 128, xray: lambda.Tracing.ACTIVE,
+    });
+    // PassThrough behind a traced REST API: API Gateway samples the request
+    // and Lambda records no function segment, so INVOKE and the runtime carry
+    // the same Parent, API Gateway's subsegment.
+    const passThrough = createEarlyFlushLambda(this, props, `early-flush-xray-passthrough-${latestNodeName}`, latestNode, {
+      handler: 'early_flush.handler', code: nodeCode, memorySize: 128, xray: lambda.Tracing.PASS_THROUGH,
+    });
+    new apigateway.LambdaRestApi(this, 'EarlyFlushXrayPassThroughApi', {
+      restApiName: `${props.prefix}early-flush-xray-passthrough`,
+      handler: passThrough,
+      proxy: true,
+      deployOptions: { tracingEnabled: true },
+      endpointConfiguration: { types: [apigateway.EndpointType.REGIONAL] },
+    });
+
     for (const runtime of runtimes) {
       const runtimeName = runtime.name.replace(/\./g, '-');
       new lambda.Function(this, `single-traced-${runtimeName}`, {
@@ -307,6 +384,103 @@ class NodeStack extends cdk.NestedStack {
           DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
           DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
           DASH0_EXTENSION_LOG_LEVEL: "info",
+        },
+        logGroup: props.logGroup,
+        loggingFormat: lambda.LoggingFormat.TEXT,
+      });
+    }
+
+    // Exercise the layer's SDK and extension masking with a customer-bundled OTel API.
+    // One supported runtime is sufficient for this extension-owned behavior.
+    for (const [mode, rules] of [
+      ['disabled', 'false'],
+      ['general', 'true'],
+      ['custom', '["^customer[.]email$"]'],
+    ]) {
+      new lambdaNodejs.NodejsFunction(this, `span-masking-${mode}`, {
+        functionName: `${props.prefix}span-masking-${mode}`,
+        runtime: runtimes[0],
+        memorySize: 128,
+        entry: path.join(__dirname, '../lambdas/node/span_masking.ts'),
+        handler: 'handler',
+        architecture: lambda.Architecture.X86_64,
+        timeout: cdk.Duration.seconds(10),
+        layers: [props.layer],
+        role: props.role,
+        environment: {
+          AWS_LAMBDA_EXEC_WRAPPER: '/opt/wrapper',
+          DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+          DASH0_ENDPOINT: 'https://ingress.eu-west-1.aws.dash0-dev.com:4318',
+          DASH0_EXTENSION_LOG_LEVEL: 'info',
+          DASH0_SEND_ON_INVOCATION_END: 'true',
+          DASH0_MASK_RULES: '["^customer[.]credential$"]',
+          // The narrow test rules must not expose the function's credentials.
+          DASH0_MASK_ENV_VARS: '[".*"]',
+          DASH0_MASK_SPAN_ATTRIBUTES: rules,
+        },
+        logGroup: props.logGroup,
+        loggingFormat: lambda.LoggingFormat.TEXT,
+      });
+    }
+
+    // Custom (user-defined) OpenTelemetry API metrics. Bundled with NodejsFunction because the
+    // handler ships its own @opentelemetry/api, as customers do; the layer's copy is bundled into
+    // init.mjs and not resolvable from user code.
+    for (const runtime of runtimes) {
+      const runtimeName = runtime.name.replace(/\./g, '-');
+      new lambdaNodejs.NodejsFunction(this, `custommetrics-${runtimeName}`, {
+        functionName: `${props.prefix}custommetrics-${runtimeName}`,
+        runtime,
+        memorySize: 128,
+        entry: path.join(__dirname, '../lambdas/node/custom_metrics.ts'),
+        handler: 'handler',
+        architecture: lambda.Architecture.X86_64,
+        timeout: cdk.Duration.seconds(10),
+        layers: [props.layer],
+        role: props.role,
+        environment: {
+          AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+          DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+          DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+          DASH0_EXTENSION_LOG_LEVEL: "info",
+          DASH0_SEND_ON_INVOCATION_END: 'true',
+        },
+        logGroup: props.logGroup,
+        loggingFormat: lambda.LoggingFormat.TEXT,
+      });
+    }
+
+    // globalThis.configureTracer and configureMeter, defined in a file the function loads with
+    // NODE_OPTIONS before the layer's /opt/init.mjs. The bundle is a single file, so the hook file
+    // is copied next to it after bundling, where it lands at /var/task/otel-extension.mjs.
+    for (const runtime of runtimes) {
+      const runtimeName = runtime.name.replace(/\./g, '-');
+      new lambdaNodejs.NodejsFunction(this, `configure-hooks-${runtimeName}`, {
+        functionName: `${props.prefix}configure-hooks-${runtimeName}`,
+        runtime,
+        memorySize: 128,
+        entry: path.join(__dirname, '../lambdas/node/configure_hooks.ts'),
+        handler: 'handler',
+        architecture: lambda.Architecture.X86_64,
+        timeout: cdk.Duration.seconds(10),
+        bundling: {
+          commandHooks: {
+            beforeBundling: () => [],
+            beforeInstall: () => [],
+            afterBundling: (inputDir: string, outputDir: string) => [
+              `cp ${inputDir}/lambdas/node/configure_hooks_extension.mjs ${outputDir}/otel-extension.mjs`,
+            ],
+          },
+        },
+        layers: [props.layer],
+        role: props.role,
+        environment: {
+          AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+          NODE_OPTIONS: "--import /var/task/otel-extension.mjs",
+          DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+          DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+          DASH0_EXTENSION_LOG_LEVEL: "info",
+          DASH0_SEND_ON_INVOCATION_END: 'true',
         },
         logGroup: props.logGroup,
         loggingFormat: lambda.LoggingFormat.TEXT,
@@ -380,6 +554,11 @@ class JavaStack extends cdk.NestedStack {
 
     createLambdas(this, runtimes, props.layer, props.role, props.logGroup, props.prefix, overrides);
 
+    const latestJava = runtimes[runtimes.length - 1];
+    createEarlyFlushLambda(this, props, `early-flush-${latestJava.name.replace(/\./g, '-')}`, latestJava, {
+      handler: 'org.example.EarlyFlushHandler::handleRequest', code: javaCode, memorySize: 512,
+    });
+
     // Custom (user-defined) OpenTelemetry API metrics. Kept as a separate loop instead of a
     // createLambdas scenario to avoid multiplying the function count. OTEL_METRICS_EXPORTER is
     // intentionally not set: the test relies on the layer enabling the OTLP metrics exporter by default.
@@ -440,6 +619,64 @@ class ManualStack extends cdk.NestedStack {
         role: props.role,
         environment: {
           AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+          DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+          DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+          DASH0_EXTENSION_LOG_LEVEL: "info",
+        },
+        logGroup: props.logGroup,
+        loggingFormat: lambda.LoggingFormat.TEXT,
+      });
+    }
+  }
+}
+
+const GO_BUILD_COMMAND = 'CGO_ENABLED=0 go build -trimpath -tags lambda.norpc -o';
+
+function createGoCode(sourceDir: string, architecture: lambda.Architecture): lambda.Code {
+  const goArch = architecture === lambda.Architecture.ARM_64 ? 'arm64' : 'amd64';
+  return lambda.Code.fromAsset(sourceDir, {
+    assetHashType: cdk.AssetHashType.OUTPUT,
+    bundling: {
+      image: cdk.DockerImage.fromRegistry('public.ecr.aws/docker/library/golang:1.26'),
+      environment: { GOOS: 'linux', GOARCH: goArch, GOCACHE: '/tmp/go-cache', GOPATH: '/tmp/go' },
+      command: ['bash', '-c', `${GO_BUILD_COMMAND} /asset-output/bootstrap .`],
+      local: {
+        tryBundle(outputDir: string) {
+          try {
+            execSync('go version', { stdio: 'ignore' });
+          } catch {
+            return false;
+          }
+          execSync(`${GO_BUILD_COMMAND} ${path.join(outputDir, 'bootstrap')} .`, {
+            cwd: sourceDir,
+            env: { ...process.env, GOOS: 'linux', GOARCH: goArch },
+            stdio: 'inherit',
+          });
+          return true;
+        },
+      },
+    },
+  });
+}
+
+class GoManualStack extends cdk.NestedStack {
+  constructor(scope: Construct, id: string, props: SubStackProps) {
+    super(scope, id, props);
+
+    const sourceDir = path.join(__dirname, '../lambdas/go-manual');
+    for (const architecture of [lambda.Architecture.X86_64, lambda.Architecture.ARM_64]) {
+      const functionName = `${props.prefix}go-manual-instrumentation-${architecture.name}`;
+      new lambda.Function(this, functionName, {
+        functionName,
+        runtime: lambda.Runtime.PROVIDED_AL2023,
+        architecture,
+        memorySize: 512,
+        handler: 'bootstrap',
+        timeout: cdk.Duration.seconds(10),
+        code: createGoCode(sourceDir, architecture),
+        layers: [props.layer],
+        role: props.role,
+        environment: {
           DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
           DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
           DASH0_EXTENSION_LOG_LEVEL: "info",
@@ -550,6 +787,13 @@ export class IntegrationTestsStack extends cdk.Stack {
     });
 
     new ManualStack(this, 'ManualStack', {
+      role,
+      layer: manualLayer,
+      logGroup: sharedLogGroup,
+      prefix,
+    });
+
+    new GoManualStack(this, 'GoManualStack', {
       role,
       layer: manualLayer,
       logGroup: sharedLogGroup,

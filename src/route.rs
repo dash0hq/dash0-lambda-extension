@@ -116,7 +116,8 @@ static ROUTES: Lazy<Routes> = Lazy::new(|| {
 
 pub fn init() {
     Lazy::force(&ROUTES);
-    Lazy::force(&HTTPS_CLIENT);
+    // HTTPS_CLIENT is intentionally left lazy: it's only needed at the first
+    // telemetry export, so building it here would delay extension registration.
     invocation_entry::force_init();
 }
 
@@ -146,8 +147,10 @@ pub async fn dispatch(req: Request<Incoming>) -> Result<Response<ResBody>, Infal
 pub(crate) static HTTPS_CLIENT: Lazy<Client<hyper_rustls::HttpsConnector<HttpConnector>, ReqBody>> =
     Lazy::new(|| {
         let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .expect("failed to load native TLS root certificates")
+            .with_tls_config(
+                crate::util::tls::client_config()
+                    .expect("failed to load native TLS root certificates"),
+            )
             .https_only()
             .enable_http1()
             .build();

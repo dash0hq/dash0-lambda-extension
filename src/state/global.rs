@@ -36,13 +36,32 @@ pub fn get_function_arn() -> Option<String> {
     match (account_id, region, function_name) {
         (Some(account_id), Some(region), Some(function_name)) => {
             let arn = format!(
-                "arn:aws:lambda:{}:{}:function:{}",
-                region, account_id, function_name
+                "arn:{}:lambda:{}:{}:function:{}",
+                aws_partition(&region),
+                region,
+                account_id,
+                function_name
             );
             *guard = Some(arn.clone());
             Some(arn)
         }
         _ => None,
+    }
+}
+
+/// The ARN partition of an AWS region, the same mapping the Dash0
+/// distributions use. Check `us-isob-` before its prefix `us-iso-`.
+pub fn aws_partition(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "aws-cn"
+    } else if region.starts_with("us-gov-") {
+        "aws-us-gov"
+    } else if region.starts_with("us-isob-") {
+        "aws-iso-b"
+    } else if region.starts_with("us-iso-") {
+        "aws-iso"
+    } else {
+        "aws"
     }
 }
 
@@ -147,6 +166,48 @@ mod tests {
             get_function_arn(),
             Some("arn:aws:lambda:us-west-2:111122223333:function:my-function".to_string())
         );
+    }
+
+    #[test]
+    fn aws_partition_follows_region_prefix() {
+        assert_eq!(aws_partition("eu-central-1"), "aws");
+        assert_eq!(aws_partition("us-east-1"), "aws");
+        assert_eq!(aws_partition("cn-north-1"), "aws-cn");
+        assert_eq!(aws_partition("cn-northwest-1"), "aws-cn");
+        assert_eq!(aws_partition("us-gov-west-1"), "aws-us-gov");
+        assert_eq!(aws_partition("us-iso-east-1"), "aws-iso");
+        assert_eq!(aws_partition("us-isob-east-1"), "aws-iso-b");
+    }
+
+    #[test]
+    #[serial]
+    fn constructs_arn_in_the_partition_of_the_region() {
+        for (region, expected) in [
+            (
+                "cn-north-1",
+                "arn:aws-cn:lambda:cn-north-1:111122223333:function:my-function",
+            ),
+            (
+                "us-gov-west-1",
+                "arn:aws-us-gov:lambda:us-gov-west-1:111122223333:function:my-function",
+            ),
+            (
+                "us-iso-east-1",
+                "arn:aws-iso:lambda:us-iso-east-1:111122223333:function:my-function",
+            ),
+            (
+                "us-isob-east-1",
+                "arn:aws-iso-b:lambda:us-isob-east-1:111122223333:function:my-function",
+            ),
+        ] {
+            reset_state();
+            *ACCOUNT_ID.lock() = Some("111122223333".to_string());
+            env::set_var("AWS_REGION", region);
+            env::set_var("AWS_LAMBDA_FUNCTION_NAME", "my-function");
+
+            assert_eq!(get_function_arn().as_deref(), Some(expected));
+        }
+        reset_state();
     }
 
     #[test]

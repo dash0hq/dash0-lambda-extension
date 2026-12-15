@@ -4,6 +4,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      version:
+        description: Layer version to release. `auto` releases the version after the highest one in any region; the current highest re-releases it, skipping the layers already out.
+        required: true
+        default: auto
 
 permissions:
   id-token: write
@@ -14,92 +19,151 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
 
+  # The regions the layers are published to, from regions.txt.
+  regions:
+    runs-on: ubuntu-latest
+    outputs:
+      regions: ${{ steps.regions.outputs.regions }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read regions.txt
+        id: regions
+        run: echo "regions=$(jq -cR 'select(length > 0)' regions.txt | jq -cs .)" >> "$GITHUB_OUTPUT"
+
   deploy-dev:
     if: github.event_name == 'push'
-    needs: build
+    needs: [build, regions]
     strategy:
       matrix:
-        region: [us-east-1, us-east-2, us-west-1, us-west-2, ap-south-1, ap-northeast-1, ap-northeast-2, ap-northeast-3, ap-southeast-1, ap-southeast-2, ca-central-1, eu-central-1, eu-west-1, eu-west-2, eu-west-3, eu-north-1, il-central-1, sa-east-1]
+        region: ${{ fromJSON(needs.regions.outputs.regions) }}
     uses: ./.github/workflows/publish.yml
     with:
       environment: dev-integration
       region: ${{ matrix.region }}
+      publish_images: false
     secrets: inherit
 
-  deploy-prod:
-    if: github.event_name == 'workflow_dispatch'
+  # Runs on every merge so a broken public push shows up before a release.
+  publish-images-dev:
+    if: github.event_name == 'push'
     needs: build
-    strategy:
-      matrix:
-        region: [us-east-1, us-east-2, us-west-1, us-west-2, ap-south-1, ap-northeast-1, ap-northeast-2, ap-northeast-3, ap-southeast-1, ap-southeast-2, ca-central-1, eu-central-1, eu-west-1, eu-west-2, eu-west-3, eu-north-1, il-central-1, sa-east-1]
-    uses: ./.github/workflows/publish.yml
+    uses: ./.github/workflows/publish-images.yml
     with:
-      environment: prod-integration
-      region: ${{ matrix.region }}
+      environment: dev-integration
     secrets: inherit
 
-  sanity-checks:
+  # Settles the release version before any region publishes, so every region
+  # publishes the same one. deploy-prod pads the version counters up to it.
+  resolve-version:
     if: github.event_name == 'workflow_dispatch'
-    needs: deploy-prod
-    uses: ./.github/workflows/sanity-checks.yml
-    secrets: inherit
-
-  create-release:
-    if: github.event_name == 'workflow_dispatch'
-    needs: deploy-prod
     runs-on: ubuntu-latest
     environment: prod-integration
     outputs:
-      node_version: ${{ steps.layers.outputs.node_version }}
-      python_version: ${{ steps.layers.outputs.python_version }}
-      java_version: ${{ steps.layers.outputs.java_version }}
-      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      node_version: ${{ steps.version.outputs.version }}
+      python_version: ${{ steps.version.outputs.version }}
+      java_version: ${{ steps.version.outputs.version }}
+      manual_version: ${{ steps.version.outputs.version }}
+      tag: v${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+        working-directory: tools/layers
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: eu-central-1
 
-      - name: Get layer versions
-        id: layers
+      - name: Resolve the release version
+        id: version
+        env:
+          REQUESTED: ${{ inputs.version }}
         run: |
-          for layer in python node java manual; do
-            version=$(aws lambda list-layer-versions \
-              --layer-name "dash0-extension-${layer}" \
-              --query 'LayerVersions[0].Version' \
-              --output text)
-            echo "${layer}_version=${version}" >> "$GITHUB_OUTPUT"
-          done
+          version=$(node tools/layers/src/layers.ts resolve-version "$REQUESTED")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Determine tag from layer version
-        id: tag
-        run: |
-          PYTHON="${{ steps.layers.outputs.python_version }}"
-          NODE="${{ steps.layers.outputs.node_version }}"
-          JAVA="${{ steps.layers.outputs.java_version }}"
-          MANUAL="${{ steps.layers.outputs.manual_version }}"
+  deploy-prod:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build, regions, resolve-version]
+    strategy:
+      # A failed region must not cancel the others partway through a publish.
+      fail-fast: false
+      matrix:
+        region: ${{ fromJSON(needs.regions.outputs.regions) }}
+    uses: ./.github/workflows/publish.yml
+    with:
+      environment: prod-integration
+      region: ${{ matrix.region }}
+      publish_images: false
+      version: ${{ needs.resolve-version.outputs.version }}
+    secrets: inherit
 
-          # The release tag must equal the published layer version. That only has
-          # a single meaning when all four layers are aligned; if they have
-          # drifted, fail loudly instead of silently picking one.
-          if [ "$PYTHON" != "$NODE" ] || [ "$PYTHON" != "$JAVA" ] || [ "$PYTHON" != "$MANUAL" ]; then
-            echo "error: layer versions have drifted (python=$PYTHON node=$NODE java=$JAVA manual=$MANUAL); refusing to tag" >&2
-            exit 1
-          fi
+  # After publish-images, so the image check runs against this release's
+  # `latest` and not the previous one.
+  sanity-checks:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [deploy-prod, publish-images]
+    uses: ./.github/workflows/sanity-checks.yml
+    secrets: inherit
 
-          echo "tag=v${PYTHON}" >> "$GITHUB_OUTPUT"
+  # The release tag must equal the layer version in every region. If one
+  # drifted, this fails; dispatching the same version again repairs it.
+  verify-layer-versions:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [resolve-version, deploy-prod]
+    runs-on: ubuntu-latest
+    environment: prod-integration
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+        working-directory: tools/layers
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-central-1
+
+      - name: Check every layer is at the release version in every region
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: node tools/layers/src/layers.ts verify "$VERSION"
+
+  # After deploy-prod, so a partial layer rollout never moves the public
+  # `latest` tag, and after resolve-version, so the images carry the layer version.
+  publish-images:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [resolve-version, verify-layer-versions]
+    uses: ./.github/workflows/publish-images.yml
+    with:
+      environment: prod-integration
+      tags: ${{ needs.resolve-version.outputs.tag }} latest
+    secrets: inherit
+
+  # Waits for publish-images so a release never exists without its images. If the
+  # image push fails, re-run the failed jobs: the layers are already published.
+  create-release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [resolve-version, publish-images]
+    runs-on: ubuntu-latest
+    environment: prod-integration
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          PYTHON: ${{ needs.resolve-version.outputs.python_version }}
+          NODE: ${{ needs.resolve-version.outputs.node_version }}
+          JAVA: ${{ needs.resolve-version.outputs.java_version }}
+          MANUAL: ${{ needs.resolve-version.outputs.manual_version }}
+          IMAGE_REGISTRY: public.ecr.aws/${{ vars.ECR_PUBLIC_ALIAS }}
         run: |
-          PYTHON="${{ steps.layers.outputs.python_version }}"
-          NODE="${{ steps.layers.outputs.node_version }}"
-          JAVA="${{ steps.layers.outputs.java_version }}"
-          MANUAL="${{ steps.layers.outputs.manual_version }}"
-
           cat <<EOF > /tmp/release-notes.md
           ## Layer ARNs
 
@@ -114,10 +178,25 @@ jobs:
 
           **Manual:**
           \`arn:aws:lambda:<region>:115813213817:layer:dash0-extension-manual:${MANUAL}\`
+
+          ## Container images
+
+          **Python:**
+          \`${IMAGE_REGISTRY}/extension-python:${TAG}\`
+
+          **Node:**
+          \`${IMAGE_REGISTRY}/extension-node:${TAG}\`
+
+          **Java:**
+          \`${IMAGE_REGISTRY}/extension-java:${TAG}\`
           EOF
 
-          gh release create "${{ steps.tag.outputs.tag }}" \
-            --title "${{ steps.tag.outputs.tag }}" \
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::warning::Release ${TAG} already exists; leaving it as is"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --title "$TAG" \
             --notes-file /tmp/release-notes.md \
             --generate-notes
 
@@ -127,7 +206,7 @@ jobs:
   # Opens a PR (rather than pushing to master) so the change is reviewed before it ships.
   sync-plugin-versions:
     if: github.event_name == 'workflow_dispatch'
-    needs: create-release
+    needs: [resolve-version, create-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,10 +216,10 @@ jobs:
       - name: Sync bundled versions.json, bump plugin version, and open PR
         env:
           GH_TOKEN: ${{ github.token }}
-          NODE: ${{ needs.create-release.outputs.node_version }}
-          PYTHON: ${{ needs.create-release.outputs.python_version }}
-          JAVA: ${{ needs.create-release.outputs.java_version }}
-          TAG: ${{ needs.create-release.outputs.tag }}
+          NODE: ${{ needs.resolve-version.outputs.node_version }}
+          PYTHON: ${{ needs.resolve-version.outputs.python_version }}
+          JAVA: ${{ needs.resolve-version.outputs.java_version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
         run: |
           # Merge onto the existing file so keys we don't manage here (e.g.
           # dash0-extension-manual or a future runtime) are preserved rather than dropped.
@@ -164,6 +243,10 @@ jobs:
           new_plugin_version=$(jq -r .version sls-plugin/package.json)
 
           branch="chore/sync-layer-versions-${TAG}"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "::warning::Branch ${branch} already exists; not opening another sync PR"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"

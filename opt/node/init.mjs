@@ -3,6 +3,7 @@ import {AwsLambdaInstrumentation} from '@opentelemetry/instrumentation-aws-lambd
 import {registerInstrumentations} from '@opentelemetry/instrumentation';
 import {register} from "module";
 import {resolveLambdaHandler} from "./lambdaHandlerResolution.mjs";
+import {chooseHandlerWrapperByArity} from "./lambdaHandlerArity.mjs";
 
 try {
 
@@ -44,6 +45,15 @@ try {
         lambdaHandler ? {lambdaHandler} : {}
     );
 
+    // Upstream reads `package.json` next to the handler file to match it against the
+    // supported versions, which for the handler are only `*`. Deployment packages usually
+    // have no `package.json` there, so every cold start logged "Failed extracting version
+    // /var/task". The version is never used, so skip the lookup.
+    awsLambdaInstrumentation._extractPackageVersion = () => undefined;
+
+    // Stops the runtime's callback-handler warning for handlers without a callback.
+    chooseHandlerWrapperByArity(awsLambdaInstrumentation);
+
 // Override _onRequire on the instance to fix non-configurable exports before patching.
 // We can't override init() because it's already called during construction (via enable()).
 // _onRequire is called lazily when modules are required, so this override takes effect
@@ -53,16 +63,24 @@ try {
         return originalOnRequire.call(this, module, makeExportsConfigurable(exports), name, basedir);
     };
 
-    const tracerProvider = (await dash0.init).tracerProvider;
+    const {tracerProvider, meterProvider} = await dash0.init;
 
+    // Passing the meter provider makes the instrumentation force-flush it at handler exit.
     registerInstrumentations({
         instrumentations: [
             awsLambdaInstrumentation
         ],
-        tracerProvider
+        tracerProvider,
+        meterProvider
     });
 
-    register('import-in-the-middle/hook.mjs', import.meta.url);
+    if (Number(process.versions.node.split('.')[0]) >= 26) {
+        // Node.js 26 deprecates module.register() (DEP0205). Use the synchronous
+        // module.registerHooks() loader there; older runtimes keep the async loader.
+        (await import('import-in-the-middle/register-hooks.mjs')).register();
+    } else {
+        register('import-in-the-middle/hook.mjs', import.meta.url);
+    }
 
 } catch (err) {
     console.error('Error initializing Dash0 tracer:', err);

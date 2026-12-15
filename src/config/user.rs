@@ -10,6 +10,39 @@ pub fn is_send_on_invocation_end() -> bool {
     }
 }
 
+/// Return true if DASH0_NEXT is set to a truthy value: the preview of the
+/// extension's next behavior. Defaults to false.
+pub fn is_next() -> bool {
+    match std::env::var("DASH0_NEXT") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Return true if the live log tee runs: DASH0_NEXT is on, log collection is
+/// on, and DASH0_DISABLE_LOG_TEE (the kill switch) is not set to a truthy value.
+pub fn is_log_tee_enabled() -> bool {
+    let disabled = match std::env::var("DASH0_DISABLE_LOG_TEE") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    };
+    is_next() && !disabled && !is_telemetry_log_collection_disabled()
+}
+
+/// Directory of the log tee's FIFOs and PID file. The wrapper reads the same
+/// variable; only tests change it.
+pub fn log_tee_dir() -> std::path::PathBuf {
+    std::env::var("_DASH0_LOG_TEE_DIR")
+        .unwrap_or_else(|_| "/tmp/dash0-log-tee".to_string())
+        .into()
+}
+
 pub fn is_auto_instrumented_disabled() -> bool {
     if std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err() {
         return true;
@@ -44,6 +77,46 @@ pub fn request_timeout_ms() -> u64 {
         Ok(val) => val.parse::<u64>().unwrap_or(2000),
         Err(_) => 2000,
     }
+}
+
+/// Buffered telemetry (all signals) that triggers an early flush while an
+/// invocation is still running. DASH0_FLUSH_THRESHOLD in KB, default 2048 (2 MiB).
+pub fn flush_threshold_bytes() -> usize {
+    std::env::var("DASH0_FLUSH_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048)
+        * 1024
+}
+
+/// Longest time buffered telemetry waits while an invocation is still running.
+/// DASH0_FLUSH_INTERVAL in ms, default 10000.
+pub fn flush_interval_ms() -> u64 {
+    std::env::var("DASH0_FLUSH_INTERVAL")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10_000)
+}
+
+/// Hard limit for buffered telemetry (all signals). Incoming telemetry above it
+/// is dropped. DASH0_MAX_BUFFER_SIZE in KB; defaults to 10% of the function
+/// memory, clamped to 8–64 MiB.
+pub fn max_buffer_bytes() -> usize {
+    if let Some(kb) = std::env::var("DASH0_MAX_BUFFER_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return kb * 1024;
+    }
+    let function_mb = function_memory_mb().unwrap_or(1024);
+    (function_mb * 1024 * 1024 / 10).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
+/// The function's configured memory in MB, from Lambda's environment.
+pub fn function_memory_mb() -> Option<usize> {
+    std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
 }
 
 pub fn request_retries() -> usize {
@@ -127,6 +200,20 @@ pub fn is_telemetry_metrics_disabled() -> bool {
 /// See `http_attributes::extract_span_name`.
 pub fn is_api_gateway_span_name_enabled() -> bool {
     match std::env::var("DASH0_ENABLE_API_GATEWAY_SPAN_NAME") {
+        Ok(val) => matches!(
+            val.as_str(),
+            "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// When true, a 4xx `statusCode` returned by an HTTP-triggered invocation
+/// marks the handler span as an error, as 5xx always does. Off by default:
+/// the HTTP semantic conventions leave SERVER spans `UNSET` for 4xx, since
+/// the server handled the request as designed.
+pub fn is_http_4xx_as_error_enabled() -> bool {
+    match std::env::var("DASH0_HTTP_4XX_AS_ERROR") {
         Ok(val) => matches!(
             val.as_str(),
             "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes" | "y" | "Y"
@@ -258,6 +345,48 @@ mod tests {
         assert!(is_auto_instrumented_disabled());
         std::env::remove_var("AWS_LAMBDA_EXEC_WRAPPER");
         std::env::remove_var("DASH0_DISABLE_AUTO_INSTRUMENTATION");
+    }
+
+    #[test]
+    #[serial]
+    fn flush_settings_parse_kb_and_ms_with_defaults() {
+        use super::{flush_interval_ms, flush_threshold_bytes};
+        std::env::remove_var("DASH0_FLUSH_THRESHOLD");
+        std::env::remove_var("DASH0_FLUSH_INTERVAL");
+        assert_eq!(flush_threshold_bytes(), 2048 * 1024);
+        assert_eq!(flush_interval_ms(), 10_000);
+
+        std::env::set_var("DASH0_FLUSH_THRESHOLD", "300");
+        std::env::set_var("DASH0_FLUSH_INTERVAL", "0");
+        assert_eq!(flush_threshold_bytes(), 300 * 1024);
+        assert_eq!(flush_interval_ms(), 0);
+
+        std::env::set_var("DASH0_FLUSH_THRESHOLD", "2MB");
+        std::env::set_var("DASH0_FLUSH_INTERVAL", "-1");
+        assert_eq!(flush_threshold_bytes(), 2048 * 1024);
+        assert_eq!(flush_interval_ms(), 10_000);
+        std::env::remove_var("DASH0_FLUSH_THRESHOLD");
+        std::env::remove_var("DASH0_FLUSH_INTERVAL");
+    }
+
+    #[test]
+    #[serial]
+    fn max_buffer_is_ten_percent_of_function_memory_clamped() {
+        use super::max_buffer_bytes;
+        const MIB: usize = 1024 * 1024;
+        std::env::remove_var("DASH0_MAX_BUFFER_SIZE");
+        for (memory_mb, expected) in [
+            ("128", 128 * MIB / 10), // 12.8 MiB, inside the bounds
+            ("2048", 64 * MIB),      // 204.8 MiB, clamped to 64 MiB
+            ("64", 8 * MIB),         // 6.4 MiB, clamped to 8 MiB
+        ] {
+            std::env::set_var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", memory_mb);
+            assert_eq!(max_buffer_bytes(), expected, "{} MB function", memory_mb);
+        }
+        std::env::set_var("DASH0_MAX_BUFFER_SIZE", "100");
+        assert_eq!(max_buffer_bytes(), 100 * 1024, "explicit KB value wins");
+        std::env::remove_var("DASH0_MAX_BUFFER_SIZE");
+        std::env::remove_var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE");
     }
 
     #[test]

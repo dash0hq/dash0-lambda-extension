@@ -9,6 +9,10 @@ pub struct StoredTrace {
     pub headers: hyper::HeaderMap,
     pub body: Vec<u8>,
     pub invocation_ids: Vec<String>,
+    /// The request carries the Lambda handler span. It is changed again when
+    /// the return value is captured, so it is never flushed before
+    /// the invocation ends.
+    pub contains_handler_span: bool,
 }
 
 #[derive(Clone)]
@@ -57,10 +61,23 @@ pub fn snapshot_metrics() -> Vec<StoredMetric> {
 
 static METRIC_STORE: Lazy<Mutex<Vec<StoredMetric>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
+/// Bytes of buffered OTLP logs and metrics.
+pub fn buffered_bytes() -> usize {
+    let logs: usize = LOG_STORE.lock().iter().map(|l| l.body.len()).sum();
+    let metrics: usize = METRIC_STORE.lock().iter().map(|m| m.body.len()).sum();
+    logs + metrics
+}
+
 static CURRENT_INVOCATION_ID: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+/// Bumped whenever the current invocation changes, so a hot path can notice
+/// a change without taking the lock.
+pub static CURRENT_INVOCATION_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub fn store_current_invocation_id(invocation_id: &str) {
     *CURRENT_INVOCATION_ID.lock() = Some(invocation_id.to_string());
+    CURRENT_INVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn get_current_invocation_id() -> Option<String> {

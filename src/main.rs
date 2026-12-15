@@ -1,3 +1,8 @@
+// mimalloc parses logs about 20% faster than musl's allocator on Lambda; its
+// options are set in opt/entrypoint to keep its memory use low.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::net::SocketAddr;
 
 use hyper::server::conn::http1;
@@ -124,8 +129,13 @@ async fn main() {
         }
     });
 
+    otlp::flusher::spawn();
+
     // Initialize the extension and continually get next extension event.
     tokio::task::spawn(async {
+        // The FIFOs must exist before Lambda starts the runtime, which it does
+        // once every extension registered.
+        extension::log_tee::start();
         extension::register::register().await;
         extension::register::register_telemetry().await;
         // Lambda Application runtime will start once our extension is registered

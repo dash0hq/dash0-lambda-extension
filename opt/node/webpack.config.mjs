@@ -28,6 +28,16 @@ export default {
   resolve: {
     extensions: [".mjs", ".js", ".json"],
   },
+  module: {
+    parser: {
+      javascript: {
+        // Leave `createRequire(...)` to Node. webpack 5.112 rewrites
+        // `createRequire(file).resolve(...)` to `(void 0).resolve(...)` (5.104 did not),
+        // which breaks the bare-specifier handler lookup in lambdaHandlerResolution.mjs.
+        createRequire: false,
+      },
+    },
+  },
   externalsType: "module",
   externals: [
     // Node.js built-ins - use node: prefix for ESM
@@ -51,6 +61,11 @@ export default {
         "import-in-the-middle",
         "module-details-from-path",
       ];
+
+      // ESM entry points of import-in-the-middle, loaded lazily from /opt/node_modules
+      if (request.startsWith("import-in-the-middle/")) {
+        return callback(null, `import ${request}`);
+      }
 
       if (requireExternals.includes(request)) {
         // Use commonjs for these since they're CJS modules

@@ -13,7 +13,10 @@ import {InvokeCommand, LambdaClient} from "@aws-sdk/client-lambda";
 
 // `severity` defaults to "info" when omitted. Pass `severity: ""` explicitly to expect an
 // unset severity (severityNumber 0, empty severityText) -- e.g. an unparsed log line.
-export type LogToCheck = { message: string; severity?: string; isJson?: boolean; spanId?: string; attributes?: Record<string, string> };
+// `severityNumber`, when set, is also asserted (the backend sets only the number when it
+// infers severity from a JSON body).
+// `absent: true` asserts that no log record contains `message`.
+export type LogToCheck = { message: string; severity?: string; severityNumber?: number; isJson?: boolean; spanId?: string; attributes?: Record<string, string>; absent?: boolean };
 
 export const RESOURCE_PREFIX = process.env.RESOURCE_PREFIX ?? '';
 
@@ -98,13 +101,18 @@ export const invokeFunction = async (
 
     if (!invocationEnd) {
         await delay(4000);
-        await lambdaClient.send(
-            new InvokeCommand({
-                FunctionName: functionName,
-                InvocationType: 'RequestResponse',
-                Payload: Buffer.from(payload),
-            })
-        );
+        // The Telemetry API delivers the first invocation's last events (runtimeDone, report, late logs)
+        // only when the second one thaws the environment, which can be after the second INVOKE flush.
+        // The third INVOKE flush sends them.
+        for (let i = 0; i < 2; i++) {
+            await lambdaClient.send(
+                new InvokeCommand({
+                    FunctionName: functionName,
+                    InvocationType: 'RequestResponse',
+                    Payload: Buffer.from(payload),
+                })
+            );
+        }
     }
 
     expect(response.StatusCode).toBeLessThan(300);
@@ -273,6 +281,7 @@ export const checkLogs = async ({
                 if (!matched) {
                     continue;
                 }
+                expect(matchedCheck?.absent, `Unexpected log: ${logRecord.body?.stringValue}`).not.toBe(true);
 
                 // Verify trace/span IDs
                 if (matchedSpanId) {
@@ -293,6 +302,9 @@ export const checkLogs = async ({
                     expectedSeverity = jsonSeverity ?? "info";
                 }
                 expect(logRecord.severityText.toLowerCase(), `Wrong severity: ${JSON.stringify(logRecord)}`).toEqual(expectedSeverity);
+                if (matchedCheck?.severityNumber !== undefined) {
+                    expect(logRecord.severityNumber, `Wrong severity number: ${JSON.stringify(logRecord)}`).toEqual(matchedCheck.severityNumber);
+                }
 
                 // Verify custom attributes if specified
                 if (matchedCheck?.attributes) {
@@ -302,7 +314,7 @@ export const checkLogs = async ({
                     }
                 }
             }
-            for (const logToCheck of logsToBeChecked) {
+            for (const logToCheck of logsToBeChecked.filter(l => !l.absent)) {
                 expect(logsToBeCheckedCount[logToCheck.message], `Log not found: ${logToCheck.message}`).toBeTruthy();
             }
             break;
@@ -581,8 +593,11 @@ export const runAllTests = (scenario: string, runtimes: readonly string[], verif
     const invocationEndValues = [true, false] as const;
     const tracedValues = [true, false] as const;
 
+    const latestRuntime = runtimes[runtimes.length - 1];
     for (const runtime of runtimes) {
-        for (const architecture of architectures) {
+        // The stack deploys the latest runtime once more with DASH0_NEXT=true, named "next" in the architecture slot.
+        const variants: readonly string[] = runtime === latestRuntime ? [...architectures, 'next'] : architectures;
+        for (const architecture of variants) {
             for (const invocationEnd of invocationEndValues) {
                 for (const traced of tracedValues) {
                     const invocationEndLabel = invocationEnd ? 'true' : 'false';
@@ -599,4 +614,46 @@ export const runAllTests = (scenario: string, runtimes: readonly string[], verif
             }
         }
     }
+}
+
+const DOCKERIZED_HANDLER_SCOPE_NAMES = {
+    python: 'opentelemetry.instrumentation.aws_lambda',
+    node: '@opentelemetry/instrumentation-aws-lambda',
+    java: 'io.opentelemetry.aws-lambda-events-2.2',
+};
+
+export type DockerizedRuntime = keyof typeof DOCKERIZED_HANDLER_SCOPE_NAMES;
+
+export const verifyDockerizedInvocation = async (functionName: string, runtime: DockerizedRuntime) => {
+    const invocationId = await invokeFunction(functionName, true, false);
+
+    const { traceId, rootSpanId } = await checkMainSpans({
+        invocationId,
+        functionName,
+        handlerScopeName: DOCKERIZED_HANDLER_SCOPE_NAMES[runtime],
+    });
+
+    const logsToBeChecked: LogToCheck[] = [
+        { message: 'START RequestId: ' },
+        { message: 'END RequestId: ' },
+        { message: JSON.stringify({ name: "dash0_payload", type: "lambda_event", message: { parameter1: "right" } }), isJson: true },
+        { message: JSON.stringify({ name: "dash0_payload", type: "lambda_return_value" }), isJson: true },
+    ]
+    await checkLogs({
+        invocationId,
+        functionName,
+        traceId,
+        parentSpanId: rootSpanId,
+        success: true,
+        logsToBeChecked,
+    });
+
+    // Overhead span is sent on the next invocation; trigger one
+    await invokeFunction(functionName, true, false);
+    await checkOverheadSpan({
+        invocationId,
+        functionName,
+        traceId,
+        rootSpanId,
+    });
 }
