@@ -28,7 +28,7 @@ pub enum HttpEventKind {
     Alb,
 }
 
-fn string_kv(key: &str, value: String) -> KeyValue {
+pub(crate) fn string_kv(key: &str, value: String) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {
@@ -37,7 +37,7 @@ fn string_kv(key: &str, value: String) -> KeyValue {
     }
 }
 
-fn int_kv(key: &str, value: i64) -> KeyValue {
+pub(crate) fn int_kv(key: &str, value: i64) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {

@@ -104,9 +104,9 @@ pub fn build_synthetic_trace(
         );
     }
 
-    let (http_request_attributes, http_span_name) =
-        invocation_entry::get_http_request_data(invocation_id);
-    attributes.extend(http_request_attributes);
+    let (raw_event_attributes, http_span_name) =
+        invocation_entry::get_raw_event_data(invocation_id);
+    attributes.extend(raw_event_attributes);
     if let Some(name) = http_span_name {
         span_name = name;
     }
@@ -486,7 +486,7 @@ fn extract_span_attributes_from_event(event_payload: &str) -> Vec<KeyValue> {
 /// (no PII risk); headers and the query string are opt-in via
 /// `DASH0_API_GATEWAY_*` env vars, which cover both trigger types.
 /// Must be called on the raw, unmasked event — see
-/// `extract_http_request_data_from_raw_event`.
+/// `extract_raw_event_data`.
 fn extract_http_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
     use crate::otlp::attributes::http_request_header;
     use crate::otlp::http_attributes::*;
@@ -511,6 +511,63 @@ fn extract_http_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
     ));
 
     attrs
+}
+
+/// OTel messaging attributes for MSK (`aws:kafka`) and self-managed Kafka
+/// events. Unlike other batch triggers, these have no `Records` array: records
+/// sit in a `records` map from `<topic>-<partition>` to record arrays.
+/// Must be called on the raw, unmasked event — see `extract_raw_event_data`.
+fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
+    use crate::otlp::attributes::*;
+    use crate::otlp::http_attributes::{int_kv, string_kv};
+
+    let event_source = match json_val.get("eventSource").and_then(|v| v.as_str()) {
+        Some(source @ ("aws:kafka" | "SelfManagedKafka")) => source,
+        _ => return Vec::new(),
+    };
+
+    let mut attrs = vec![
+        string_kv(FAAS_TRIGGER, event_source.to_string()),
+        string_kv(MESSAGING_SYSTEM, "kafka".to_string()),
+        string_kv(MESSAGING_OPERATION_TYPE, "process".to_string()),
+    ];
+    if let Some(arn) = json_val.get("eventSourceArn").and_then(|v| v.as_str()) {
+        attrs.push(string_kv(DASH0_FAAS_TRIGGER_ARN, arn.to_string()));
+    }
+
+    let Some(partitions) = json_val.get("records").and_then(|v| v.as_object()) else {
+        return attrs;
+    };
+    let records: Vec<&serde_json::Value> = partitions
+        .values()
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .collect();
+    let count = records.len() as i64;
+    attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
+    attrs.push(int_kv(DASH0_FAAS_RECORD_COUNT, count));
+
+    let topic = same_for_all(records.iter().map(|r| r.get("topic")?.as_str()));
+    if let Some(topic) = topic {
+        attrs.push(string_kv(MESSAGING_DESTINATION_NAME, topic.to_string()));
+        // A partition ID only identifies a partition within one topic.
+        if let Some(partition) = same_for_all(records.iter().map(|r| r.get("partition")?.as_i64()))
+        {
+            attrs.push(string_kv(
+                MESSAGING_DESTINATION_PARTITION_ID,
+                partition.to_string(),
+            ));
+        }
+    }
+
+    attrs
+}
+
+/// The value every item shares, or `None` when there are no items, one is
+/// `None`, or two differ.
+fn same_for_all<T: PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> Option<T> {
+    let first = values.next()??;
+    values.all(|v| v.as_ref() == Some(&first)).then_some(first)
 }
 
 /// Whether the invocation's original event was an API Gateway v1/v2 proxy
@@ -558,28 +615,28 @@ fn extract_http_response_attributes(return_value: &str) -> Vec<KeyValue> {
     attrs
 }
 
-/// Extracts HTTP semconv request attributes and (when
-/// `DASH0_ENABLE_API_GATEWAY_SPAN_NAME` is set) the derived `<METHOD> <route>`
-/// span name, directly from the raw invoke event bytes.
+/// Extracts HTTP semconv request attributes, Kafka messaging attributes and
+/// (when `DASH0_ENABLE_API_GATEWAY_SPAN_NAME` is set) the derived
+/// `<METHOD> <route>` span name, directly from the raw invoke event bytes.
 ///
 /// This must run before `process_payload` masks the event: masking
 /// (default rule `.*key.*`, case-insensitive) corrupts structural fields
 /// like HTTP API v2's `routeKey`, which is otherwise indistinguishable from
 /// a real secret once replaced with the mask placeholder. ALB events have no
 /// such field, but query-string and header names are equally exposed to the
-/// mask rules, so they take the same path. Called once from
+/// mask rules, so they take the same path, and so do Kafka `records` entries,
+/// which are keyed by topic name. Called once from
 /// `runtime_proxy.rs::validate_and_mangle_next_event`, before masking, and
 /// the result is stored on `InvocationEntry` for later use by
 /// `add_event_payload_to_span` / `build_synthetic_trace`.
-pub(crate) fn extract_http_request_data_from_raw_event(
-    raw_event_bytes: &[u8],
-) -> (Vec<KeyValue>, Option<String>) {
+pub(crate) fn extract_raw_event_data(raw_event_bytes: &[u8]) -> (Vec<KeyValue>, Option<String>) {
     let json_val: serde_json::Value = match serde_json::from_slice(raw_event_bytes) {
         Ok(v) => v,
         Err(_) => return (Vec::new(), None),
     };
 
-    let attributes = extract_http_attributes(&json_val);
+    let mut attributes = extract_http_attributes(&json_val);
+    attributes.extend(extract_kafka_attributes(&json_val));
 
     let span_name = if crate::config::user::is_api_gateway_span_name_enabled() {
         crate::otlp::http_attributes::detect_http_event(&json_val)
@@ -614,9 +671,9 @@ fn add_event_payload_to_span(span: &mut Span, invocation_id: &str) {
         );
     }
 
-    let (http_request_attributes, http_span_name) =
-        invocation_entry::get_http_request_data(invocation_id);
-    span.attributes.extend(http_request_attributes);
+    let (raw_event_attributes, http_span_name) =
+        invocation_entry::get_raw_event_data(invocation_id);
+    span.attributes.extend(raw_event_attributes);
     if let Some(name) = http_span_name {
         span.name = name;
     }
@@ -1160,9 +1217,8 @@ mod tests {
 
     #[test]
     fn extracting_from_the_raw_event_yields_the_real_unmasked_route() {
-        let (attrs, _span_name) = super::extract_http_request_data_from_raw_event(
-            v2_event_with_masking_prone_route_key().as_bytes(),
-        );
+        let (attrs, _span_name) =
+            super::extract_raw_event_data(v2_event_with_masking_prone_route_key().as_bytes());
 
         let route = attrs
             .iter()
@@ -1197,7 +1253,7 @@ mod tests {
             "isBase64Encoded": false
         }"#;
 
-        let (attrs, _span_name) = super::extract_http_request_data_from_raw_event(event.as_bytes());
+        let (attrs, _span_name) = super::extract_raw_event_data(event.as_bytes());
 
         let string_attr = |key: &str| {
             attrs
@@ -1228,11 +1284,115 @@ mod tests {
     /// non-HTTP trigger that happens to return a `statusCode` stays untouched.
     #[test]
     fn non_http_events_yield_no_http_attributes() {
-        let (attrs, span_name) = super::extract_http_request_data_from_raw_event(
-            br#"{"Records": [{"eventSource": "aws:sqs"}]}"#,
-        );
+        let (attrs, span_name) =
+            super::extract_raw_event_data(br#"{"Records": [{"eventSource": "aws:sqs"}]}"#);
         assert!(attrs.is_empty());
         assert!(span_name.is_none());
+    }
+
+    fn kafka_record(topic: &str, partition: i64) -> serde_json::Value {
+        serde_json::json!({
+            "topic": topic, "partition": partition, "offset": 15,
+            "timestamp": 1545084650987_i64, "timestampType": "CREATE_TIME",
+            "key": "abcDEFghiJKLmnoPQRstuVWXyz1234==", "value": "SGVsbG8=", "headers": []
+        })
+    }
+
+    fn raw_event_attrs(event: serde_json::Value) -> Vec<KeyValue> {
+        super::extract_raw_event_data(event.to_string().as_bytes()).0
+    }
+
+    fn attr<'a>(attrs: &'a [KeyValue], key: &str) -> Option<&'a Value> {
+        attrs
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref())
+    }
+
+    fn str_value(s: &str) -> Value {
+        Value::StringValue(s.to_string())
+    }
+
+    #[test]
+    fn msk_event_counts_records_across_partitions() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "aws:kafka",
+            "eventSourceArn": "arn:aws:kafka:eu-central-1:123456789012:cluster/orders/751d2973-2",
+            "bootstrapServers": "b-1.orders.kafka.eu-central-1.amazonaws.com:9092",
+            "records": {
+                "order-events-0": [kafka_record("order-events", 0), kafka_record("order-events", 0), kafka_record("order-events", 0)],
+                "order-events-1": [kafka_record("order-events", 1), kafka_record("order-events", 1)]
+            }
+        }));
+
+        assert_eq!(attr(&attrs, "faas.trigger"), Some(&str_value("aws:kafka")));
+        assert_eq!(attr(&attrs, "messaging.system"), Some(&str_value("kafka")));
+        assert_eq!(
+            attr(&attrs, "messaging.operation.type"),
+            Some(&str_value("process"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("order-events"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(5))
+        );
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(5))
+        );
+        assert_eq!(
+            attr(&attrs, "dash0.faas.trigger_arn"),
+            Some(&str_value(
+                "arn:aws:kafka:eu-central-1:123456789012:cluster/orders/751d2973-2"
+            ))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+    }
+
+    #[test]
+    fn self_managed_kafka_event_from_one_partition_sets_the_partition_id() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "bootstrapServers": "broker-1:9092,broker-2:9092",
+            "records": { "dealer-updates-2": [kafka_record("dealer-updates", 2), kafka_record("dealer-updates", 2)] }
+        }));
+
+        assert_eq!(
+            attr(&attrs, "faas.trigger"),
+            Some(&str_value("SelfManagedKafka"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("dealer-updates"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.partition.id"),
+            Some(&str_value("2"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "dash0.faas.trigger_arn"), None);
+    }
+
+    #[test]
+    fn kafka_event_with_several_topics_names_no_destination() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "records": { "orders-0": [kafka_record("orders", 0)], "refunds-0": [kafka_record("refunds", 0)] }
+        }));
+
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
     }
 
     fn make_span_with_invocation(invocation_id: &str) -> Span {

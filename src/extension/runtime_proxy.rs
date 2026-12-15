@@ -401,8 +401,8 @@ async fn validate_and_mangle_next_event(
     // corrupts structural fields like HTTP API v2's `routeKey` (case-
     // insensitive match on the default `.*key.*` rule), which would
     // otherwise leak the mask placeholder into http.route.
-    let (http_request_attributes, http_span_name) =
-        crate::otlp::span_mutations::extract_http_request_data_from_raw_event(&body_bytes);
+    let (raw_event_attributes, http_span_name) =
+        crate::otlp::span_mutations::extract_raw_event_data(&body_bytes);
 
     let payload = process_payload(&String::from_utf8_lossy(&body_bytes));
 
@@ -416,7 +416,7 @@ async fn validate_and_mangle_next_event(
     );
     invocation_entry::update(&_aws_request_id, |entry| {
         entry.event_payload = Some(payload);
-        entry.http_request_attributes = http_request_attributes;
+        entry.raw_event_attributes = raw_event_attributes;
         entry.http_span_name = http_span_name;
         if let Some(log) = event_log {
             entry.push_log(log);
@@ -943,6 +943,74 @@ mod tests {
         );
 
         std::env::remove_var("DASH0_ENABLE_API_GATEWAY_SPAN_NAME");
+        invocation_entry::remove(invocation_id);
+    }
+
+    /// The `records` map of a Kafka event is keyed by `<topic>-<partition>`,
+    /// so the default `.*key.*` rule masks a topic such as `api-keys` in the
+    /// stored payload. The messaging attributes must still be correct.
+    #[tokio::test]
+    #[serial]
+    async fn kafka_round_trip_keeps_messaging_attributes_of_a_masked_topic() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let invocation_id = "test-kafka-masked-topic-req-id";
+        let record = serde_json::json!({
+            "topic": "api-keys", "partition": 0, "offset": 15, "timestamp": 1545084650987_i64,
+            "timestampType": "CREATE_TIME", "value": "SGVsbG8=", "headers": []
+        });
+        let event_body = serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "bootstrapServers": "broker-1:9092",
+            "records": { "api-keys-0": [record.clone(), record.clone(), record] }
+        })
+        .to_string();
+
+        let sandbox_addr = queue_sandbox_event(event_body, invocation_id.to_string()).await;
+        std::env::set_var("AWS_LAMBDA_RUNTIME_API", &sandbox_addr);
+        let extension_addr = spawn_extension_dispatcher().await;
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+        let next_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "http://{}/2018-06-01/runtime/invocation/next",
+                extension_addr
+            ))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(client.request(next_req).await.unwrap().status(), 200);
+
+        let stored_event_payload = invocation_entry::get_event_payload(invocation_id)
+            .expect("event payload should be stored after /next");
+        assert!(
+            stored_event_payload.contains(r#""api-keys-0":"****""#),
+            "expected the records of topic api-keys to be masked, got: {stored_event_payload}"
+        );
+
+        let traces_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/2018-06-01/traces", extension_addr))
+            .header("content-type", "application/x-protobuf")
+            .body(Full::new(Bytes::from(otlp_trace_body_for(invocation_id))))
+            .unwrap();
+        assert_eq!(client.request(traces_req).await.unwrap().status(), 200);
+
+        let entry = invocation_entry::get(invocation_id)
+            .expect("invocation entry should exist after the round trip");
+        assert_eq!(
+            find_string_attr(&entry.handler_attributes, "messaging.destination.name"),
+            Some("api-keys".to_string())
+        );
+        assert_eq!(
+            find_int_attr(&entry.handler_attributes, "messaging.batch.message_count"),
+            Some(3)
+        );
+        assert_eq!(
+            find_string_attr(&entry.handler_attributes, "faas.trigger"),
+            Some("SelfManagedKafka".to_string())
+        );
+
         invocation_entry::remove(invocation_id);
     }
 }

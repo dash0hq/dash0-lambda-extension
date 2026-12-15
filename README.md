@@ -327,10 +327,15 @@ The following attributes are added to spans by the extension (if relevant):
 | Attribute | Type | Description |
 |---|---|---|
 | `faas.invocation_id` | string | The AWS request ID of the current invocation. |
-| `faas.trigger` | string | The event source that triggered the Lambda (e.g., `aws:sqs`, `aws:dynamodb`, `aws:event_bridge`). Extracted from the event payload. |
+| `faas.trigger` | string | The event source that triggered the Lambda (e.g., `aws:sqs`, `aws:dynamodb`, `aws:event_bridge`, `aws:kafka`, `SelfManagedKafka`). Extracted from the event payload. |
 | `faas.init_duration` | double | The cold start initialization duration in milliseconds. Only present on cold start invocations. |
-| `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS). |
-| `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN). |
+| `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS, Kafka). |
+| `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN, MSK cluster ARN). |
+| `messaging.system` | string | `kafka`. Amazon MSK- and self-managed Kafka-triggered invocations only. |
+| `messaging.operation.type` | string | `process`. Kafka-triggered invocations only. |
+| `messaging.destination.name` | string | The Kafka topic. Kafka-triggered invocations only, and only when every record in the batch is from the same topic. |
+| `messaging.destination.partition.id` | string | The Kafka partition. Kafka-triggered invocations only, and only when every record in the batch is from the same topic and partition. |
+| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions. Kafka-triggered invocations only. |
 | `dash0.faas.event_bridge_source` | string | The `source` field from an EventBridge event. |
 | `dash0.faas.event_bridge_detail_type` | string | The `detail-type` field from an EventBridge event. |
 | `http.request.method` | string | The HTTP method. API Gateway- and ALB-triggered invocations only. |
