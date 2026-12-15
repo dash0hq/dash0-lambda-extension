@@ -545,10 +545,9 @@ fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
         .flatten()
         .collect();
     let count = records.len() as i64;
-    // Semconv: SHOULD NOT be set on spans that operate on a single message.
-    if count > 1 {
-        attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
-    }
+    // Set even for one record: the event source mapping always delivers a
+    // batch, unlike the single-message spans semconv exempts.
+    attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
     attrs.push(int_kv(DASH0_FAAS_RECORD_COUNT, count));
 
     let topic = same_for_all(records.iter().map(|r| r.get("topic")?.as_str()));
@@ -1400,13 +1399,16 @@ mod tests {
     }
 
     #[test]
-    fn kafka_event_with_one_record_sets_no_batch_count() {
+    fn kafka_event_with_one_record_is_still_a_batch() {
         let attrs = raw_event_attrs(serde_json::json!({
             "eventSource": "aws:kafka",
             "records": { "orders-0": [kafka_record("orders", 0)] }
         }));
 
-        assert_eq!(attr(&attrs, "messaging.batch.message_count"), None);
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(1))
+        );
         assert_eq!(
             attr(&attrs, "dash0.faas.record_count"),
             Some(&Value::IntValue(1))
@@ -1438,7 +1440,10 @@ mod tests {
             attr(&attrs, "dash0.faas.record_count"),
             Some(&Value::IntValue(0))
         );
-        assert_eq!(attr(&attrs, "messaging.batch.message_count"), None);
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(0))
+        );
         assert_eq!(attr(&attrs, "messaging.destination.name"), None);
 
         let attrs = raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka" }));
