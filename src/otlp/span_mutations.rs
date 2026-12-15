@@ -23,7 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// duplicate its own. Call at `platform.runtimeDone`: the runtime has asked for
 /// its next event by then, so an SDK has already flushed its spans.
 pub fn build_missing_handler_span(invocation_id: &str) {
-    if crate::config::is_auto_instrumented_disabled()
+    if crate::config::user::is_web_adapter()
+        || crate::config::is_auto_instrumented_disabled()
         || invocation_entry::spans_received(invocation_id)
     {
         return;

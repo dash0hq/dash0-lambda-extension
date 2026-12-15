@@ -43,6 +43,13 @@ pub fn log_tee_dir() -> std::path::PathBuf {
         .into()
 }
 
+/// The layer entrypoint detects the ZIP adapter before starting the extension.
+pub fn is_web_adapter() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("_DASH0_WEB_ADAPTER").as_deref() == Ok("true"));
+    *ENABLED
+}
+
 pub fn is_auto_instrumented_disabled() -> bool {
     if std::env::var("AWS_LAMBDA_EXEC_WRAPPER").is_err() {
         return true;

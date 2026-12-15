@@ -204,7 +204,7 @@ fn extract_kinesis_link(record: &serde_json::Value) -> Option<Link> {
 /// Parses a W3C traceparent header and returns (trace_id, span_id) as byte vectors.
 /// Format: {version}-{trace_id}-{span_id}-{flags}
 /// Example: 00-026d2b5d090c15f6423df90800000000-157c058e59db86fb-01
-fn parse_traceparent(traceparent: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn parse_traceparent(traceparent: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     let parts: Vec<&str> = traceparent.split('-').collect();
     if parts.len() != 4 {
         return None;

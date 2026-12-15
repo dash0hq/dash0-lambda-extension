@@ -16,4 +16,4 @@ if { [ -z "$DASH0_DISABLE_AUTO_INSTRUMENTATION" ] || [ "${DASH0_DISABLE_AUTO_INS
   export NODE_OPTIONS="${NODE_OPTIONS} --import \"${PACKAGE_PATH}\""
 fi
 
-exec "${args[@]}"
+start_runtime "${args[@]}"

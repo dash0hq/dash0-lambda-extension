@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 #
 # 
 # Entrypoint for Lambda sandbox runtime. 
@@ -18,6 +18,20 @@ export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
 export MIMALLOC_ARENA_EAGER_COMMIT="${MIMALLOC_ARENA_EAGER_COMMIT:-0}"
 export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-0}"
 export MIMALLOC_PAGE_COMMIT_ON_DEMAND="${MIMALLOC_PAGE_COMMIT_ON_DEMAND:-1}"
+
+if [ -x /opt/extensions/lambda-adapter ]; then
+    . /opt/shared.sh
+    detect_web_adapter
+    if [[ "${_DASH0_WEB_ADAPTER:-}" == true && ! "${DASH0_DISABLE_TELEMETRY_TRACES,,}" =~ ^(true|1|yes|y)$ ]]; then
+        if [ "${AWS_LAMBDA_EXEC_WRAPPER:-}" != /opt/wrapper ]; then
+            echo "[DASH0] Lambda Web Adapter detected. Set AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper to load Dash0 instrumentation before /opt/bootstrap." >&2
+        fi
+        proxy="127.0.0.1:${DASH0_LISTENER_PORT:-9009}"
+        if [ "${AWS_LWA_LAMBDA_RUNTIME_API_PROXY:-}" != "$proxy" ]; then
+            echo "[DASH0] Set AWS_LWA_LAMBDA_RUNTIME_API_PROXY=$proxy on the function to route Lambda Web Adapter invocations through Dash0." >&2
+        fi
+    fi
+fi
 
 # select the architecture of x86_64 or aarch64
 args=("$@")
