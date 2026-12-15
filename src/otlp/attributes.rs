@@ -16,6 +16,7 @@ pub const FAAS_INIT_DURATION: &str = "faas.init_duration";
 // Messaging attributes
 pub const MESSAGING_SYSTEM: &str = "messaging.system";
 pub const MESSAGING_OPERATION_TYPE: &str = "messaging.operation.type";
+pub const MESSAGING_OPERATION_NAME: &str = "messaging.operation.name";
 pub const MESSAGING_DESTINATION_NAME: &str = "messaging.destination.name";
 pub const MESSAGING_DESTINATION_PARTITION_ID: &str = "messaging.destination.partition.id";
 pub const MESSAGING_BATCH_MESSAGE_COUNT: &str = "messaging.batch.message_count";

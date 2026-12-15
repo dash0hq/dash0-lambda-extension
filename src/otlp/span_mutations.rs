@@ -530,6 +530,7 @@ fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
         string_kv(FAAS_TRIGGER, event_source.to_string()),
         string_kv(MESSAGING_SYSTEM, "kafka".to_string()),
         string_kv(MESSAGING_OPERATION_TYPE, "process".to_string()),
+        string_kv(MESSAGING_OPERATION_NAME, "process".to_string()),
     ];
     if let Some(arn) = json_val.get("eventSourceArn").and_then(|v| v.as_str()) {
         attrs.push(string_kv(DASH0_FAAS_TRIGGER_ARN, arn.to_string()));
@@ -544,7 +545,10 @@ fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
         .flatten()
         .collect();
     let count = records.len() as i64;
-    attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
+    // Semconv: SHOULD NOT be set on spans that operate on a single message.
+    if count > 1 {
+        attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
+    }
     attrs.push(int_kv(DASH0_FAAS_RECORD_COUNT, count));
 
     let topic = same_for_all(records.iter().map(|r| r.get("topic")?.as_str()));
@@ -1393,6 +1397,53 @@ mod tests {
         );
         assert_eq!(attr(&attrs, "messaging.destination.name"), None);
         assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+    }
+
+    #[test]
+    fn kafka_event_with_one_record_sets_no_batch_count() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "aws:kafka",
+            "records": { "orders-0": [kafka_record("orders", 0)] }
+        }));
+
+        assert_eq!(attr(&attrs, "messaging.batch.message_count"), None);
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(1))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("orders"))
+        );
+    }
+
+    #[test]
+    fn kafka_event_with_incomplete_records_omits_what_it_cannot_derive() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "records": {
+                "orders-0": [kafka_record("orders", 0), {"partition": 0, "offset": 1}],
+                "broken": "not an array"
+            }
+        }));
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+
+        let attrs =
+            raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka", "records": {} }));
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(0))
+        );
+        assert_eq!(attr(&attrs, "messaging.batch.message_count"), None);
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+
+        let attrs = raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka" }));
+        assert_eq!(attr(&attrs, "messaging.system"), Some(&str_value("kafka")));
+        assert_eq!(attr(&attrs, "dash0.faas.record_count"), None);
     }
 
     fn make_span_with_invocation(invocation_id: &str) -> Span {

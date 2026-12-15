@@ -332,10 +332,10 @@ The following attributes are added to spans by the extension (if relevant):
 | `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS, Kafka). |
 | `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN, MSK cluster ARN). |
 | `messaging.system` | string | `kafka`. Amazon MSK- and self-managed Kafka-triggered invocations only. |
-| `messaging.operation.type` | string | `process`. Kafka-triggered invocations only. |
+| `messaging.operation.type`, `messaging.operation.name` | string | `process`. Kafka-triggered invocations only. |
 | `messaging.destination.name` | string | The Kafka topic. Kafka-triggered invocations only, and only when every record in the batch is from the same topic. |
 | `messaging.destination.partition.id` | string | The Kafka partition. Kafka-triggered invocations only, and only when every record in the batch is from the same topic and partition. |
-| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions. Kafka-triggered invocations only. |
+| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions. Kafka-triggered invocations with more than one record only; `dash0.faas.record_count` is always set. |
 | `dash0.faas.event_bridge_source` | string | The `source` field from an EventBridge event. |
 | `dash0.faas.event_bridge_detail_type` | string | The `detail-type` field from an EventBridge event. |
 | `http.request.method` | string | The HTTP method. API Gateway- and ALB-triggered invocations only. |

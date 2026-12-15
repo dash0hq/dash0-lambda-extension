@@ -185,6 +185,40 @@ function createEarlyFlushLambda(
   });
 }
 
+/**
+ * A success-handler function that only test-kafka-trigger invokes, with a
+ * Kafka event. Sharing a function with another suite would race for its cold
+ * start, which the init span assertions in checkMainSpans need.
+ */
+function createKafkaTriggerLambda(
+    scope: Construct,
+    props: SubStackProps,
+    runtime: lambda.Runtime,
+    options: { handler: string; code: lambda.Code; memorySize: number },
+): lambda.Function {
+  const name = `kafka-trigger-${runtime.name.replace(/\./g, '-')}`;
+  return new lambda.Function(scope, name, {
+    functionName: `${props.prefix}${name}`,
+    runtime,
+    memorySize: options.memorySize,
+    handler: options.handler,
+    architecture: lambda.Architecture.X86_64,
+    timeout: cdk.Duration.seconds(10),
+    code: options.code,
+    layers: [props.layer],
+    role: props.role,
+    environment: {
+      AWS_LAMBDA_EXEC_WRAPPER: "/opt/wrapper",
+      DASH0_TOKEN: process.env.DASH0_DEV_API_TOKEN!,
+      DASH0_ENDPOINT: "https://ingress.eu-west-1.aws.dash0-dev.com:4318",
+      DASH0_EXTENSION_LOG_LEVEL: "info",
+      DASH0_SEND_ON_INVOCATION_END: "true",
+    },
+    logGroup: props.logGroup,
+    loggingFormat: lambda.LoggingFormat.TEXT,
+  });
+}
+
 class PythonStack extends cdk.NestedStack {
   constructor(scope: Construct, id: string, props: SubStackProps) {
     super(scope, id, props);
@@ -196,6 +230,9 @@ class PythonStack extends cdk.NestedStack {
     createLambdas(this, runtimes, props.layer, props.role, props.logGroup, props.prefix, {
       code: pythonCode,
       dash0TokenSecretArn: props.dash0TokenSecretArn,
+    });
+    createKafkaTriggerLambda(this, props, runtimes[runtimes.length - 1], {
+      handler: 'success.handler', code: pythonCode, memorySize: 128,
     });
 
     // Dependency conflict test lambdas
@@ -319,6 +356,9 @@ class NodeStack extends cdk.NestedStack {
     const latestNode = runtimes[runtimes.length - 1];
     const latestNodeName = latestNode.name.replace(/\./g, '-');
     const nodeCode = lambda.Code.fromAsset(path.join(__dirname, '../lambdas/node'));
+    createKafkaTriggerLambda(this, props, latestNode, {
+      handler: 'success.handler', code: nodeCode, memorySize: 128,
+    });
     createEarlyFlushLambda(this, props, `early-flush-${latestNodeName}`, latestNode, {
       handler: 'early_flush.handler', code: nodeCode, memorySize: 128,
     });
@@ -557,6 +597,9 @@ class JavaStack extends cdk.NestedStack {
     const latestJava = runtimes[runtimes.length - 1];
     createEarlyFlushLambda(this, props, `early-flush-${latestJava.name.replace(/\./g, '-')}`, latestJava, {
       handler: 'org.example.EarlyFlushHandler::handleRequest', code: javaCode, memorySize: 512,
+    });
+    createKafkaTriggerLambda(this, props, latestJava, {
+      handler: 'org.example.HelloHandler::handleRequest', code: javaCode, memorySize: 512,
     });
 
     // Custom (user-defined) OpenTelemetry API metrics. Kept as a separate loop instead of a

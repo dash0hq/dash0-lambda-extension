@@ -29,7 +29,7 @@ const scenarios = [
 
 describe.concurrent('Self-managed Kafka trigger', () => {
     for (const { runtime, handlerScopeName } of scenarios) {
-        const functionName = `${RESOURCE_PREFIX}${runtime}-success-true-invocation-end-true-x86_64`;
+        const functionName = `${RESOURCE_PREFIX}kafka-trigger-${runtime}`;
         it(`adds messaging attributes to the handler span on ${runtime}`, async () => {
             const invocationId = await invokeFunction(functionName, true, false, kafkaEvent);
             const { handlerSpan } = await checkMainSpans({ invocationId, functionName, handlerScopeName });
