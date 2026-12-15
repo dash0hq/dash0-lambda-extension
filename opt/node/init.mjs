@@ -3,6 +3,7 @@ import {AwsLambdaInstrumentation} from '@opentelemetry/instrumentation-aws-lambd
 import {registerInstrumentations} from '@opentelemetry/instrumentation';
 import {register} from "module";
 import {resolveLambdaHandler} from "./lambdaHandlerResolution.mjs";
+import {chooseHandlerWrapperByArity} from "./lambdaHandlerArity.mjs";
 
 try {
 
@@ -49,6 +50,9 @@ try {
     // have no `package.json` there, so every cold start logged "Failed extracting version
     // /var/task". The version is never used, so skip the lookup.
     awsLambdaInstrumentation._extractPackageVersion = () => undefined;
+
+    // Stops the runtime's callback-handler warning for handlers without a callback.
+    chooseHandlerWrapperByArity(awsLambdaInstrumentation);
 
 // Override _onRequire on the instance to fix non-configurable exports before patching.
 // We can't override init() because it's already called during construction (via enable()).
