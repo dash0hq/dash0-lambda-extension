@@ -39,21 +39,11 @@ if (stats.hasErrors()) {
 // still ends a client span. `localhost` because the distro ignores 127.0.0.1, the
 // extension's own address.
 const handlers: Record<string, string> = {
-  'import { request } from "https"': `
-    import { request } from 'https';
-    await new Promise((resolve) => request({ host: 'localhost', port: 1 }).on('error', resolve).end());`,
-  'import { request } from "node:https"': `
-    import { request } from 'node:https';
-    await new Promise((resolve) => request({ host: 'localhost', port: 1 }).on('error', resolve).end());`,
-  'import { get } from "http"': `
-    import { get } from 'http';
-    await new Promise((resolve) => get({ host: 'localhost', port: 1 }).on('error', resolve));`,
-  'import https from "https"': `
-    import https from 'https';
-    await new Promise((resolve) => https.request({ host: 'localhost', port: 1 }).on('error', resolve).end());`,
-  'import * as https from "https"': `
-    import * as https from 'https';
-    await new Promise((resolve) => https.request({ host: 'localhost', port: 1 }).on('error', resolve).end());`,
+  'import { request } from "https"': 'request',
+  'import { request } from "node:https"': 'request',
+  'import { get } from "http"': 'get',
+  'import https from "https"': 'https.request',
+  'import * as https from "https"': 'https.request',
 };
 
 describe('outgoing requests from the bundled init.mjs', () => {
@@ -81,21 +71,32 @@ describe('outgoing requests from the bundled init.mjs', () => {
     fs.rmSync(workDir, { recursive: true, force: true });
   });
 
-  it.each(Object.entries(handlers))('traces %s', (_, source) => {
+  it.each(Object.entries(handlers))('traces %s', (statement, call) => {
     const handler = path.join(workDir, 'handler.mjs');
     const spanFile = path.join(workDir, 'spans.jsonl');
-    fs.writeFileSync(handler, source);
+    fs.writeFileSync(handler, `
+      ${statement};
+      const req = ${call}({ host: 'localhost', port: 1 });
+      console.log(req.getHeader('traceparent'));
+      await new Promise(resolve => {
+        req.on('error', resolve);
+        if (!req.writableEnded) req.end();
+      });
+    `);
     fs.rmSync(spanFile, { force: true });
 
-    execFileSync(process.execPath, ['--import', bundle, handler], {
+    const stdout = execFileSync(process.execPath, ['--import', bundle, handler], {
       cwd: workDir,
-      stdio: ['ignore', 'ignore', 'inherit'],
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
       timeout: 60_000,
       env: { ...process.env, DASH0_DEBUG_SPANDUMP: spanFile, DASH0_TOKEN: 'test', OTEL_SERVICE_NAME: 'named-builtin-imports' },
     });
 
     const spans = fs.readFileSync(spanFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
     // SpanKind.CLIENT
-    expect(spans.filter((span) => span.kind === 2)).toHaveLength(1);
+    const clients = spans.filter((span) => span.kind === 2);
+    expect(clients).toHaveLength(1);
+    expect(stdout.split('\n')).toContain(`00-${clients[0].traceId}-${clients[0].id}-01`);
   }, 90_000);
 });
