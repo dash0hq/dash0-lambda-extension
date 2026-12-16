@@ -12,7 +12,7 @@ const MAX_CHAIN_DEPTH: usize = 5;
 /// - `arn:aws:sns:us-east-1:123:my-topic` -> `my-topic`
 /// - `arn:aws:kinesis:us-east-1:123:stream/my-stream` -> `my-stream`
 /// - `arn:aws:s3:::my-bucket` -> `my-bucket`
-fn extract_name_from_arn(arn: &str) -> Option<String> {
+pub(crate) fn extract_name_from_arn(arn: &str) -> Option<String> {
     // ARN format: arn:partition:service:region:account:resource
     let parts: Vec<&str> = arn.splitn(7, ':').collect();
     if parts.len() < 6 {

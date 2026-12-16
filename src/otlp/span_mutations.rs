@@ -567,6 +567,64 @@ fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
     attrs
 }
 
+/// OTel messaging attributes for SQS, SNS and Kinesis events, which carry
+/// their messages in a `Records` array. `faas.trigger` and the record count
+/// come from `extract_span_attributes_from_event` for these triggers.
+/// Must be called on the raw, unmasked event — see `extract_raw_event_data`.
+fn extract_records_messaging_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
+    use crate::otlp::attributes::*;
+    use crate::otlp::http_attributes::{int_kv, string_kv};
+    use crate::otlp::trigger_chain::extract_name_from_arn;
+
+    let Some(records) = json_val.get("Records").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let first = records.first();
+    let source = first
+        .and_then(|r| r.get("eventSource").or_else(|| r.get("EventSource")))
+        .and_then(|v| v.as_str());
+    type ArnOf = fn(&serde_json::Value) -> Option<&str>;
+    let source_arn: ArnOf = |r| r.get("eventSourceARN")?.as_str();
+    let topic_arn: ArnOf = |r| r.get("Sns")?.get("TopicArn")?.as_str();
+    let (source, system, arn_of) = match source {
+        Some(s @ "aws:sqs") => (s, "aws_sqs", source_arn),
+        Some(s @ "aws:kinesis") => (s, "aws.kinesis", source_arn),
+        Some(s @ "aws:sns") => (s, "aws.sns", topic_arn),
+        _ => return Vec::new(),
+    };
+
+    let mut attrs = vec![
+        string_kv(MESSAGING_SYSTEM, system.to_string()),
+        string_kv(MESSAGING_OPERATION_TYPE, "process".to_string()),
+        string_kv(MESSAGING_OPERATION_NAME, "process".to_string()),
+    ];
+    // SNS invokes the function with one message; SQS and Kinesis event source
+    // mappings always deliver a batch, even of one record.
+    if source != "aws:sns" {
+        attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, records.len() as i64));
+    }
+    if let Some(name) = same_for_all(records.iter().map(arn_of)).and_then(extract_name_from_arn) {
+        attrs.push(string_kv(MESSAGING_DESTINATION_NAME, name));
+    }
+    if source == "aws:kinesis" {
+        // eventID is "<shardId>:<sequenceNumber>".
+        let shard = same_for_all(records.iter().map(|r| {
+            r.get("eventID")?
+                .as_str()?
+                .split_once(':')
+                .map(|(shard, _)| shard)
+        }));
+        if let Some(shard) = shard {
+            attrs.push(string_kv(
+                MESSAGING_DESTINATION_PARTITION_ID,
+                shard.to_string(),
+            ));
+        }
+    }
+
+    attrs
+}
+
 /// The value every item shares, or `None` when there are no items, one is
 /// `None`, or two differ.
 fn same_for_all<T: PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> Option<T> {
@@ -641,6 +699,7 @@ pub(crate) fn extract_raw_event_data(raw_event_bytes: &[u8]) -> (Vec<KeyValue>, 
 
     let mut attributes = extract_http_attributes(&json_val);
     attributes.extend(extract_kafka_attributes(&json_val));
+    attributes.extend(extract_records_messaging_attributes(&json_val));
 
     let span_name = if crate::config::user::is_api_gateway_span_name_enabled() {
         crate::otlp::http_attributes::detect_http_event(&json_val)
@@ -1290,7 +1349,9 @@ mod tests {
     fn non_http_events_yield_no_http_attributes() {
         let (attrs, span_name) =
             super::extract_raw_event_data(br#"{"Records": [{"eventSource": "aws:sqs"}]}"#);
-        assert!(attrs.is_empty());
+        assert!(attrs
+            .iter()
+            .all(|kv| !kv.key.starts_with("http.") && !kv.key.starts_with("url.")));
         assert!(span_name.is_none());
     }
 
@@ -1450,6 +1511,100 @@ mod tests {
         let attrs = raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka" }));
         assert_eq!(attr(&attrs, "messaging.system"), Some(&str_value("kafka")));
         assert_eq!(attr(&attrs, "dash0.faas.record_count"), None);
+    }
+
+    #[test]
+    fn sqs_event_gets_messaging_attributes() {
+        let record = serde_json::json!({
+            "messageId": "059f36b4", "body": "hello", "eventSource": "aws:sqs",
+            "eventSourceARN": "arn:aws:sqs:eu-central-1:123456789012:dealer-orders"
+        });
+        let attrs = raw_event_attrs(serde_json::json!({ "Records": [record] }));
+
+        assert_eq!(
+            attr(&attrs, "messaging.system"),
+            Some(&str_value("aws_sqs"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.operation.type"),
+            Some(&str_value("process"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("dealer-orders"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(1))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+        assert_eq!(
+            attr(&attrs, "faas.trigger"),
+            None,
+            "set by the masked-payload path"
+        );
+    }
+
+    #[test]
+    fn sns_event_is_not_a_batch() {
+        let attrs = raw_event_attrs(serde_json::json!({ "Records": [{
+            "EventSource": "aws:sns",
+            "Sns": { "TopicArn": "arn:aws:sns:us-east-1:123456789012:order-events", "Message": "hi" }
+        }]}));
+
+        assert_eq!(
+            attr(&attrs, "messaging.system"),
+            Some(&str_value("aws.sns"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("order-events"))
+        );
+        assert_eq!(attr(&attrs, "messaging.batch.message_count"), None);
+    }
+
+    #[test]
+    fn kinesis_event_names_stream_and_shard_only_when_shared() {
+        let record = |shard: &str| {
+            serde_json::json!({
+                "eventSource": "aws:kinesis",
+                "eventID": format!("{shard}:49590338271490256608559692538361571095921575989136588898"),
+                "eventSourceARN": "arn:aws:kinesis:us-east-2:123456789012:stream/lambda-stream",
+                "kinesis": { "data": "SGVsbG8=" }
+            })
+        };
+        let attrs = raw_event_attrs(serde_json::json!({ "Records": [
+            record("shardId-000000000006"), record("shardId-000000000006")
+        ]}));
+        assert_eq!(
+            attr(&attrs, "messaging.system"),
+            Some(&str_value("aws.kinesis"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("lambda-stream"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.partition.id"),
+            Some(&str_value("shardId-000000000006"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
+        );
+
+        let attrs = raw_event_attrs(serde_json::json!({ "Records": [
+            record("shardId-000000000006"), record("shardId-000000000007")
+        ]}));
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+    }
+
+    #[test]
+    fn non_messaging_records_get_no_messaging_attributes() {
+        let attrs = raw_event_attrs(serde_json::json!({ "Records": [
+            { "eventSource": "aws:dynamodb", "eventSourceARN": "arn:aws:dynamodb:us-east-1:1:table/t/stream/x" }
+        ]}));
+        assert!(attrs.iter().all(|kv| !kv.key.starts_with("messaging.")));
     }
 
     fn make_span_with_invocation(invocation_id: &str) -> Span {
