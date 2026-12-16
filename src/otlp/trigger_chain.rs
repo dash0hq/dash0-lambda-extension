@@ -12,7 +12,7 @@ const MAX_CHAIN_DEPTH: usize = 5;
 /// - `arn:aws:sns:us-east-1:123:my-topic` -> `my-topic`
 /// - `arn:aws:kinesis:us-east-1:123:stream/my-stream` -> `my-stream`
 /// - `arn:aws:s3:::my-bucket` -> `my-bucket`
-fn extract_name_from_arn(arn: &str) -> Option<String> {
+pub(crate) fn extract_name_from_arn(arn: &str) -> Option<String> {
     // ARN format: arn:partition:service:region:account:resource
     let parts: Vec<&str> = arn.splitn(7, ':').collect();
     if parts.len() < 6 {
@@ -24,7 +24,11 @@ fn extract_name_from_arn(arn: &str) -> Option<String> {
         return None;
     }
 
-    // For Kinesis: "stream/my-stream" -> "my-stream"
+    // Kinesis enhanced fan-out: "stream/my-stream/consumer/c:123" -> "my-stream"
+    if let Some(stream) = resource.strip_prefix("stream/") {
+        return stream.split('/').next().map(str::to_string);
+    }
+
     if let Some(after_slash) = resource.split('/').last() {
         if resource.contains('/') {
             return Some(after_slash.to_string());
@@ -1376,6 +1380,12 @@ mod tests {
     fn extract_name_kinesis() {
         assert_eq!(
             extract_name_from_arn("arn:aws:kinesis:us-east-1:123456789:stream/my-stream"),
+            Some("my-stream".to_string())
+        );
+        assert_eq!(
+            extract_name_from_arn(
+                "arn:aws:kinesis:us-east-1:123456789:stream/my-stream/consumer/con1:1540591608"
+            ),
             Some("my-stream".to_string())
         );
     }

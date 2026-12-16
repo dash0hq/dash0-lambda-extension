@@ -349,11 +349,11 @@ The following attributes are added to spans by the extension (if relevant):
 | `faas.init_duration` | double | The cold start initialization duration in milliseconds. Only present on cold start invocations. |
 | `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS, Kafka). |
 | `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN, MSK cluster ARN). |
-| `messaging.system` | string | `kafka`. Amazon MSK- and self-managed Kafka-triggered invocations only. |
-| `messaging.operation.type`, `messaging.operation.name` | string | `process`. Kafka-triggered invocations only. |
-| `messaging.destination.name` | string | The Kafka topic. Kafka-triggered invocations only, and only when every record in the batch is from the same topic. |
-| `messaging.destination.partition.id` | string | The Kafka partition. Kafka-triggered invocations only, and only when every record in the batch is from the same topic and partition. |
-| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions. Kafka-triggered invocations only, including batches of one record. |
+| `messaging.system` | string | `kafka` for Amazon MSK and self-managed Kafka, `aws_sqs` for SQS, `aws.sns` for SNS, and `aws.kinesis` for Kinesis triggers. Messaging-triggered invocations only. |
+| `messaging.operation.type`, `messaging.operation.name` | string | `process`. Messaging-triggered invocations only. |
+| `messaging.destination.name` | string | The Kafka topic, SQS queue, SNS topic, or Kinesis stream name. Only when every record in the batch comes from the same one. |
+| `messaging.destination.partition.id` | string | The Kafka partition, or the Kinesis shard ID. Only when every record in the batch comes from the same topic and partition, or the same shard. |
+| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions or shards. Kafka-, SQS-, and Kinesis-triggered invocations, including batches of one record. Not set for SNS, which delivers one message per invocation. |
 | `dash0.faas.event_bridge_source` | string | The `source` field from an EventBridge event. |
 | `dash0.faas.event_bridge_detail_type` | string | The `detail-type` field from an EventBridge event. |
 | `http.request.method` | string | The HTTP method. API Gateway- and ALB-triggered invocations only. |

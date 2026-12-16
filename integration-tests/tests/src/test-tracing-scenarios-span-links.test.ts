@@ -150,6 +150,25 @@ const verifyTracingScenario = async (
             } else {
                 expect(consumerAttrs['dash0.trigger.chain.depth']?.intValue).toEqual('1');
             }
+            // The direct trigger of sns-sqs is the SQS queue.
+            const expectedSystem: Record<string, string> = {
+                'sqs': 'aws_sqs', 'sns': 'aws.sns', 'sns-sqs': 'aws_sqs', 'kinesis': 'aws.kinesis',
+            };
+            const triggerArn: string = consumerAttrs['dash0.faas.trigger_arn'].stringValue;
+            expect(consumerAttrs['messaging.system']?.stringValue).toEqual(expectedSystem[scenarioName]);
+            expect(consumerAttrs['messaging.operation.type']?.stringValue).toEqual('process');
+            expect(consumerAttrs['messaging.operation.name']?.stringValue).toEqual('process');
+            expect(consumerAttrs['messaging.destination.name']?.stringValue)
+                .toEqual(triggerArn.split(':').pop()!.split('/').pop());
+            if (scenarioName === 'sns') {
+                expect(consumerAttrs['messaging.batch.message_count']).toBeUndefined();
+            } else {
+                expect(consumerAttrs['messaging.batch.message_count']?.intValue).toEqual(consumerAttrs['dash0.faas.record_count']?.intValue);
+            }
+            if (scenarioName === 'kinesis') {
+                expect(consumerAttrs['messaging.destination.partition.id']?.stringValue).toMatch(/^shardId-/);
+            }
+
             console.log(`Trigger chain (${scenarioName}): depth=${consumerAttrs['dash0.trigger.chain.depth']?.intValue}, hop0=${consumerAttrs['dash0.trigger.chain.0.type']?.stringValue}`);
 
             break;
