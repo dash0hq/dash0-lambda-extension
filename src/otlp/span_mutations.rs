@@ -1539,9 +1539,24 @@ mod tests {
         );
         assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
         assert_eq!(
+            attr(&attrs, "messaging.operation.name"),
+            Some(&str_value("process"))
+        );
+        assert_eq!(
             attr(&attrs, "faas.trigger"),
             None,
             "set by the masked-payload path"
+        );
+
+        let other = serde_json::json!({
+            "messageId": "2", "body": "x", "eventSource": "aws:sqs",
+            "eventSourceARN": "arn:aws:sqs:eu-central-1:123456789012:other-queue"
+        });
+        let mixed = raw_event_attrs(serde_json::json!({ "Records": [record, other] }));
+        assert_eq!(attr(&mixed, "messaging.destination.name"), None);
+        assert_eq!(
+            attr(&mixed, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
         );
     }
 

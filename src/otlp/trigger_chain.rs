@@ -24,7 +24,11 @@ pub(crate) fn extract_name_from_arn(arn: &str) -> Option<String> {
         return None;
     }
 
-    // For Kinesis: "stream/my-stream" -> "my-stream"
+    // Kinesis enhanced fan-out: "stream/my-stream/consumer/c:123" -> "my-stream"
+    if let Some(stream) = resource.strip_prefix("stream/") {
+        return stream.split('/').next().map(str::to_string);
+    }
+
     if let Some(after_slash) = resource.split('/').last() {
         if resource.contains('/') {
             return Some(after_slash.to_string());
@@ -1376,6 +1380,12 @@ mod tests {
     fn extract_name_kinesis() {
         assert_eq!(
             extract_name_from_arn("arn:aws:kinesis:us-east-1:123456789:stream/my-stream"),
+            Some("my-stream".to_string())
+        );
+        assert_eq!(
+            extract_name_from_arn(
+                "arn:aws:kinesis:us-east-1:123456789:stream/my-stream/consumer/con1:1540591608"
+            ),
             Some("my-stream".to_string())
         );
     }

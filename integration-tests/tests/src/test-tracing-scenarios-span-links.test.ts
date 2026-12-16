@@ -157,6 +157,7 @@ const verifyTracingScenario = async (
             const triggerArn: string = consumerAttrs['dash0.faas.trigger_arn'].stringValue;
             expect(consumerAttrs['messaging.system']?.stringValue).toEqual(expectedSystem[scenarioName]);
             expect(consumerAttrs['messaging.operation.type']?.stringValue).toEqual('process');
+            expect(consumerAttrs['messaging.operation.name']?.stringValue).toEqual('process');
             expect(consumerAttrs['messaging.destination.name']?.stringValue)
                 .toEqual(triggerArn.split(':').pop()!.split('/').pop());
             if (scenarioName === 'sns') {
