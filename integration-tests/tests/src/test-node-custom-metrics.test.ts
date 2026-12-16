@@ -19,11 +19,13 @@ const verifyCustomMetrics = async (functionName: string) => {
         functionName,
         metricNames: ['dash0.test.custom_counter'],
         metricType: '',
+        requireResourceId: true,
     });
     await checkMetrics({
         functionName,
         metricNames: ['dash0.test.custom_histogram'],
         metricType: 'histogram',
+        requireResourceId: true,
     });
 };
 

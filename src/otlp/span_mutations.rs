@@ -23,7 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// duplicate its own. Call at `platform.runtimeDone`: the runtime has asked for
 /// its next event by then, so an SDK has already flushed its spans.
 pub fn build_missing_handler_span(invocation_id: &str) {
-    if crate::config::is_auto_instrumented_disabled()
+    if crate::config::user::is_web_adapter()
+        || crate::config::is_auto_instrumented_disabled()
         || invocation_entry::spans_received(invocation_id)
     {
         return;
@@ -38,7 +39,20 @@ pub fn build_missing_handler_span(invocation_id: &str) {
         );
     });
     let return_value = invocation_entry::get_return_value(invocation_id);
-    if let Some(trace) = build_synthetic_trace(invocation_id, None, return_value.as_deref(), &[]) {
+    // DASH0_NEXT builds this span later, possibly at the next INVOKE, so it
+    // ends at runtimeDone. The default mode builds it on arrival of runtimeDone.
+    let end_time_nanos = if crate::config::is_next() {
+        invocation_entry::get_end_time(invocation_id).map(|t| (t * 1_000_000.0) as u64)
+    } else {
+        None
+    };
+    if let Some(trace) = build_synthetic_trace(
+        invocation_id,
+        None,
+        return_value.as_deref(),
+        &[],
+        end_time_nanos,
+    ) {
         invocation_entry::store_trace_by_id(invocation_id, trace);
     }
 }
@@ -48,11 +62,14 @@ pub fn drop_duplicate_java_instrumenations(decoded: &ExportTraceServiceRequest) 
     scope_name.as_deref() == Some("io.opentelemetry.aws-lambda-core-1.0")
 }
 
+/// Builds the handler span the extension creates itself. It ends at
+/// `end_time_nanos` when given, else now; an exception event gets the same time.
 pub fn build_synthetic_trace(
     invocation_id: &str,
     error_type: Option<&str>,
     return_value: Option<&str>,
     existing_traces: &[StoredTrace],
+    end_time_nanos: Option<u64>,
 ) -> Option<StoredTrace> {
     if crate::config::user::is_telemetry_traces_disabled() {
         return None;
@@ -69,6 +86,7 @@ pub fn build_synthetic_trace(
     let start_nanos = invocation_entry::get_start_time(invocation_id)
         .map(|t| (t * 1_000_000.0) as u64)
         .unwrap_or(now_nanos);
+    let end_nanos = end_time_nanos.unwrap_or(now_nanos);
 
     let mut attributes = crate::otlp::span_creation::get_span_attributes(invocation_id);
 
@@ -87,9 +105,9 @@ pub fn build_synthetic_trace(
         );
     }
 
-    let (http_request_attributes, http_span_name) =
-        invocation_entry::get_http_request_data(invocation_id);
-    attributes.extend(http_request_attributes);
+    let (raw_event_attributes, http_span_name) =
+        invocation_entry::get_raw_event_data(invocation_id);
+    attributes.extend(raw_event_attributes);
     if let Some(name) = http_span_name {
         span_name = name;
     }
@@ -101,7 +119,7 @@ pub fn build_synthetic_trace(
         }
     }
 
-    let exception_result = create_exception_event(error_type, return_value, now_nanos);
+    let exception_result = create_exception_event(error_type, return_value, end_nanos);
     let (events, status) = match exception_result {
         Some((event, err_type)) => (
             vec![event],
@@ -121,7 +139,7 @@ pub fn build_synthetic_trace(
         name: span_name,
         kind: SpanKind::Internal as i32,
         start_time_unix_nano: start_nanos,
-        end_time_unix_nano: now_nanos,
+        end_time_unix_nano: end_nanos,
         attributes,
         events,
         links: sqs_links,
@@ -185,12 +203,12 @@ pub fn build_synthetic_trace(
 fn create_exception_event(
     error_type: Option<&str>,
     return_value: Option<&str>,
-    now_nanos: u64,
+    time_nanos: u64,
 ) -> Option<(Event, String)> {
     if let Some(err) = error_type {
         return Some((
             Event {
-                time_unix_nano: now_nanos,
+                time_unix_nano: time_nanos,
                 name: "exception".to_string(),
                 attributes: vec![
                     KeyValue {
@@ -261,7 +279,7 @@ fn create_exception_event(
 
                 return Some((
                     Event {
-                        time_unix_nano: now_nanos,
+                        time_unix_nano: time_nanos,
                         name: "exception".to_string(),
                         attributes: attributes,
                         ..Default::default()
@@ -469,7 +487,7 @@ fn extract_span_attributes_from_event(event_payload: &str) -> Vec<KeyValue> {
 /// (no PII risk); headers and the query string are opt-in via
 /// `DASH0_API_GATEWAY_*` env vars, which cover both trigger types.
 /// Must be called on the raw, unmasked event — see
-/// `extract_http_request_data_from_raw_event`.
+/// `extract_raw_event_data`.
 fn extract_http_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
     use crate::otlp::attributes::http_request_header;
     use crate::otlp::http_attributes::*;
@@ -494,6 +512,66 @@ fn extract_http_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
     ));
 
     attrs
+}
+
+/// OTel messaging attributes for MSK (`aws:kafka`) and self-managed Kafka
+/// events. Unlike other batch triggers, these have no `Records` array: records
+/// sit in a `records` map from `<topic>-<partition>` to record arrays.
+/// Must be called on the raw, unmasked event — see `extract_raw_event_data`.
+fn extract_kafka_attributes(json_val: &serde_json::Value) -> Vec<KeyValue> {
+    use crate::otlp::attributes::*;
+    use crate::otlp::http_attributes::{int_kv, string_kv};
+
+    let event_source = match json_val.get("eventSource").and_then(|v| v.as_str()) {
+        Some(source @ ("aws:kafka" | "SelfManagedKafka")) => source,
+        _ => return Vec::new(),
+    };
+
+    let mut attrs = vec![
+        string_kv(FAAS_TRIGGER, event_source.to_string()),
+        string_kv(MESSAGING_SYSTEM, "kafka".to_string()),
+        string_kv(MESSAGING_OPERATION_TYPE, "process".to_string()),
+        string_kv(MESSAGING_OPERATION_NAME, "process".to_string()),
+    ];
+    if let Some(arn) = json_val.get("eventSourceArn").and_then(|v| v.as_str()) {
+        attrs.push(string_kv(DASH0_FAAS_TRIGGER_ARN, arn.to_string()));
+    }
+
+    let Some(partitions) = json_val.get("records").and_then(|v| v.as_object()) else {
+        return attrs;
+    };
+    let records: Vec<&serde_json::Value> = partitions
+        .values()
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .collect();
+    let count = records.len() as i64;
+    // Set even for one record: the event source mapping always delivers a
+    // batch, unlike the single-message spans semconv exempts.
+    attrs.push(int_kv(MESSAGING_BATCH_MESSAGE_COUNT, count));
+    attrs.push(int_kv(DASH0_FAAS_RECORD_COUNT, count));
+
+    let topic = same_for_all(records.iter().map(|r| r.get("topic")?.as_str()));
+    if let Some(topic) = topic {
+        attrs.push(string_kv(MESSAGING_DESTINATION_NAME, topic.to_string()));
+        // A partition ID only identifies a partition within one topic.
+        if let Some(partition) = same_for_all(records.iter().map(|r| r.get("partition")?.as_i64()))
+        {
+            attrs.push(string_kv(
+                MESSAGING_DESTINATION_PARTITION_ID,
+                partition.to_string(),
+            ));
+        }
+    }
+
+    attrs
+}
+
+/// The value every item shares, or `None` when there are no items, one is
+/// `None`, or two differ.
+fn same_for_all<T: PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> Option<T> {
+    let first = values.next()??;
+    values.all(|v| v.as_ref() == Some(&first)).then_some(first)
 }
 
 /// Whether the invocation's original event was an API Gateway v1/v2 proxy
@@ -541,28 +619,28 @@ fn extract_http_response_attributes(return_value: &str) -> Vec<KeyValue> {
     attrs
 }
 
-/// Extracts HTTP semconv request attributes and (when
-/// `DASH0_ENABLE_API_GATEWAY_SPAN_NAME` is set) the derived `<METHOD> <route>`
-/// span name, directly from the raw invoke event bytes.
+/// Extracts HTTP semconv request attributes, Kafka messaging attributes and
+/// (when `DASH0_ENABLE_API_GATEWAY_SPAN_NAME` is set) the derived
+/// `<METHOD> <route>` span name, directly from the raw invoke event bytes.
 ///
 /// This must run before `process_payload` masks the event: masking
 /// (default rule `.*key.*`, case-insensitive) corrupts structural fields
 /// like HTTP API v2's `routeKey`, which is otherwise indistinguishable from
 /// a real secret once replaced with the mask placeholder. ALB events have no
 /// such field, but query-string and header names are equally exposed to the
-/// mask rules, so they take the same path. Called once from
+/// mask rules, so they take the same path, and so do Kafka `records` entries,
+/// which are keyed by topic name. Called once from
 /// `runtime_proxy.rs::validate_and_mangle_next_event`, before masking, and
 /// the result is stored on `InvocationEntry` for later use by
 /// `add_event_payload_to_span` / `build_synthetic_trace`.
-pub(crate) fn extract_http_request_data_from_raw_event(
-    raw_event_bytes: &[u8],
-) -> (Vec<KeyValue>, Option<String>) {
+pub(crate) fn extract_raw_event_data(raw_event_bytes: &[u8]) -> (Vec<KeyValue>, Option<String>) {
     let json_val: serde_json::Value = match serde_json::from_slice(raw_event_bytes) {
         Ok(v) => v,
         Err(_) => return (Vec::new(), None),
     };
 
-    let attributes = extract_http_attributes(&json_val);
+    let mut attributes = extract_http_attributes(&json_val);
+    attributes.extend(extract_kafka_attributes(&json_val));
 
     let span_name = if crate::config::user::is_api_gateway_span_name_enabled() {
         crate::otlp::http_attributes::detect_http_event(&json_val)
@@ -597,9 +675,9 @@ fn add_event_payload_to_span(span: &mut Span, invocation_id: &str) {
         );
     }
 
-    let (http_request_attributes, http_span_name) =
-        invocation_entry::get_http_request_data(invocation_id);
-    span.attributes.extend(http_request_attributes);
+    let (raw_event_attributes, http_span_name) =
+        invocation_entry::get_raw_event_data(invocation_id);
+    span.attributes.extend(raw_event_attributes);
     if let Some(name) = http_span_name {
         span.name = name;
     }
@@ -937,7 +1015,7 @@ mod tests {
         let invocation_id = "inv-test-1";
         store_event_payload(invocation_id, r#"{"foo":"bar"}"#);
 
-        let trace = build_synthetic_trace(invocation_id, Some("CustomError"), None, &[])
+        let trace = build_synthetic_trace(invocation_id, Some("CustomError"), None, &[], None)
             .expect("trace should build");
 
         assert_eq!(trace.method, Method::POST);
@@ -993,7 +1071,7 @@ mod tests {
     fn builds_trace_without_event_payload() {
         let invocation_id = "inv-test-2";
 
-        let trace = build_synthetic_trace(invocation_id, Some("error"), None, &[])
+        let trace = build_synthetic_trace(invocation_id, Some("error"), None, &[], None)
             .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice())
@@ -1032,6 +1110,7 @@ mod tests {
             None,
             Some(r#"{"statusCode": 200, "body": "{\"records_processed\":1}"}"#),
             &[],
+            None,
         )
         .expect("trace should build");
 
@@ -1062,6 +1141,7 @@ mod tests {
             None,
             Some(r#"{"statusCode": 200, "body": "ok"}"#),
             &[],
+            None,
         )
         .expect("trace should build");
 
@@ -1141,9 +1221,8 @@ mod tests {
 
     #[test]
     fn extracting_from_the_raw_event_yields_the_real_unmasked_route() {
-        let (attrs, _span_name) = super::extract_http_request_data_from_raw_event(
-            v2_event_with_masking_prone_route_key().as_bytes(),
-        );
+        let (attrs, _span_name) =
+            super::extract_raw_event_data(v2_event_with_masking_prone_route_key().as_bytes());
 
         let route = attrs
             .iter()
@@ -1178,7 +1257,7 @@ mod tests {
             "isBase64Encoded": false
         }"#;
 
-        let (attrs, _span_name) = super::extract_http_request_data_from_raw_event(event.as_bytes());
+        let (attrs, _span_name) = super::extract_raw_event_data(event.as_bytes());
 
         let string_attr = |key: &str| {
             attrs
@@ -1209,11 +1288,168 @@ mod tests {
     /// non-HTTP trigger that happens to return a `statusCode` stays untouched.
     #[test]
     fn non_http_events_yield_no_http_attributes() {
-        let (attrs, span_name) = super::extract_http_request_data_from_raw_event(
-            br#"{"Records": [{"eventSource": "aws:sqs"}]}"#,
-        );
+        let (attrs, span_name) =
+            super::extract_raw_event_data(br#"{"Records": [{"eventSource": "aws:sqs"}]}"#);
         assert!(attrs.is_empty());
         assert!(span_name.is_none());
+    }
+
+    fn kafka_record(topic: &str, partition: i64) -> serde_json::Value {
+        serde_json::json!({
+            "topic": topic, "partition": partition, "offset": 15,
+            "timestamp": 1545084650987_i64, "timestampType": "CREATE_TIME",
+            "key": "abcDEFghiJKLmnoPQRstuVWXyz1234==", "value": "SGVsbG8=", "headers": []
+        })
+    }
+
+    fn raw_event_attrs(event: serde_json::Value) -> Vec<KeyValue> {
+        super::extract_raw_event_data(event.to_string().as_bytes()).0
+    }
+
+    fn attr<'a>(attrs: &'a [KeyValue], key: &str) -> Option<&'a Value> {
+        attrs
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref())
+    }
+
+    fn str_value(s: &str) -> Value {
+        Value::StringValue(s.to_string())
+    }
+
+    #[test]
+    fn msk_event_counts_records_across_partitions() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "aws:kafka",
+            "eventSourceArn": "arn:aws:kafka:eu-central-1:123456789012:cluster/orders/751d2973-2",
+            "bootstrapServers": "b-1.orders.kafka.eu-central-1.amazonaws.com:9092",
+            "records": {
+                "order-events-0": [kafka_record("order-events", 0), kafka_record("order-events", 0), kafka_record("order-events", 0)],
+                "order-events-1": [kafka_record("order-events", 1), kafka_record("order-events", 1)]
+            }
+        }));
+
+        assert_eq!(attr(&attrs, "faas.trigger"), Some(&str_value("aws:kafka")));
+        assert_eq!(attr(&attrs, "messaging.system"), Some(&str_value("kafka")));
+        assert_eq!(
+            attr(&attrs, "messaging.operation.type"),
+            Some(&str_value("process"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("order-events"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(5))
+        );
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(5))
+        );
+        assert_eq!(
+            attr(&attrs, "dash0.faas.trigger_arn"),
+            Some(&str_value(
+                "arn:aws:kafka:eu-central-1:123456789012:cluster/orders/751d2973-2"
+            ))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+    }
+
+    #[test]
+    fn self_managed_kafka_event_from_one_partition_sets_the_partition_id() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "bootstrapServers": "broker-1:9092,broker-2:9092",
+            "records": { "dealer-updates-2": [kafka_record("dealer-updates", 2), kafka_record("dealer-updates", 2)] }
+        }));
+
+        assert_eq!(
+            attr(&attrs, "faas.trigger"),
+            Some(&str_value("SelfManagedKafka"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("dealer-updates"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.partition.id"),
+            Some(&str_value("2"))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "dash0.faas.trigger_arn"), None);
+    }
+
+    #[test]
+    fn kafka_event_with_several_topics_names_no_destination() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "records": { "orders-0": [kafka_record("orders", 0)], "refunds-0": [kafka_record("refunds", 0)] }
+        }));
+
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+        assert_eq!(attr(&attrs, "messaging.destination.partition.id"), None);
+    }
+
+    #[test]
+    fn kafka_event_with_one_record_is_still_a_batch() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "aws:kafka",
+            "records": { "orders-0": [kafka_record("orders", 0)] }
+        }));
+
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(1))
+        );
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(1))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.destination.name"),
+            Some(&str_value("orders"))
+        );
+    }
+
+    #[test]
+    fn kafka_event_with_incomplete_records_omits_what_it_cannot_derive() {
+        let attrs = raw_event_attrs(serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "records": {
+                "orders-0": [kafka_record("orders", 0), {"partition": 0, "offset": 1}],
+                "broken": "not an array"
+            }
+        }));
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(2))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+
+        let attrs =
+            raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka", "records": {} }));
+        assert_eq!(
+            attr(&attrs, "dash0.faas.record_count"),
+            Some(&Value::IntValue(0))
+        );
+        assert_eq!(
+            attr(&attrs, "messaging.batch.message_count"),
+            Some(&Value::IntValue(0))
+        );
+        assert_eq!(attr(&attrs, "messaging.destination.name"), None);
+
+        let attrs = raw_event_attrs(serde_json::json!({ "eventSource": "aws:kafka" }));
+        assert_eq!(attr(&attrs, "messaging.system"), Some(&str_value("kafka")));
+        assert_eq!(attr(&attrs, "dash0.faas.record_count"), None);
     }
 
     fn make_span_with_invocation(invocation_id: &str) -> Span {
@@ -1269,8 +1505,9 @@ mod tests {
         store_trace(invocation_id, trace);
 
         let traces = snapshot_traces();
-        let synthetic = build_synthetic_trace(invocation_id, Some("CopiedError"), None, &traces)
-            .expect("trace should build");
+        let synthetic =
+            build_synthetic_trace(invocation_id, Some("CopiedError"), None, &traces, None)
+                .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(synthetic.body.as_slice())
             .expect("decode synthetic trace");
@@ -1651,7 +1888,7 @@ mod tests {
         let invocation_id = "inv-error-json";
         let error_json = r#"{"errorMessage": "Something went wrong", "errorType": "ValueError", "requestId": "123", "stackTrace": ["line1\n", "line2\n"]}"#;
 
-        let trace = build_synthetic_trace(invocation_id, None, Some(error_json), &[])
+        let trace = build_synthetic_trace(invocation_id, None, Some(error_json), &[], None)
             .expect("trace should build");
 
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice())
@@ -1834,7 +2071,7 @@ mod tests {
             let return_value =
                 format!(r#"{{"statusCode": {status_code}, "body": "Internal Server Error"}}"#);
 
-            let trace = build_synthetic_trace(&invocation_id, None, Some(&return_value), &[])
+            let trace = build_synthetic_trace(&invocation_id, None, Some(&return_value), &[], None)
                 .expect("should build synthetic trace");
             let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
             let span = &decoded.resource_spans[0].scope_spans[0].spans[0];
@@ -1895,6 +2132,7 @@ mod tests {
             Some("timeout"),
             Some(r#"{"statusCode": 500}"#),
             &[],
+            None,
         )
         .expect("should build synthetic trace");
         let decoded = ExportTraceServiceRequest::decode(trace.body.as_slice()).unwrap();
@@ -2007,7 +2245,7 @@ mod tests {
         let flushed = invocation_entry::take_flushable_traces();
         super::remember_flushed_span_ids(invocation_id, &flushed);
 
-        let synthetic = build_synthetic_trace(invocation_id, Some("timeout"), None, &[])
+        let synthetic = build_synthetic_trace(invocation_id, Some("timeout"), None, &[], None)
             .expect("synthetic trace");
         invocation_entry::remove(invocation_id);
         let span = ExportTraceServiceRequest::decode(synthetic.body.as_slice())
@@ -2018,6 +2256,36 @@ mod tests {
             .clone();
         assert_eq!(span.trace_id, trace_id);
         assert_eq!(span.span_id, handler_span_id);
+    }
+
+    #[test]
+    #[serial]
+    fn synthetic_trace_ends_at_the_given_end_time() {
+        // Arrange
+        let invocation_id = "inv-synthetic-end-time";
+        invocation_entry::update(invocation_id, |entry| entry.start_time = 1_000.0);
+
+        // Act
+        let trace = build_synthetic_trace(
+            invocation_id,
+            Some("timeout"),
+            None,
+            &[],
+            Some(1_020_000_000),
+        )
+        .expect("synthetic trace");
+        invocation_entry::remove(invocation_id);
+
+        // Assert
+        let span = ExportTraceServiceRequest::decode(trace.body.as_slice())
+            .unwrap()
+            .resource_spans[0]
+            .scope_spans[0]
+            .spans[0]
+            .clone();
+        assert_eq!(span.start_time_unix_nano, 1_000_000_000);
+        assert_eq!(span.end_time_unix_nano, 1_020_000_000);
+        assert_eq!(span.events[0].time_unix_nano, 1_020_000_000);
     }
 
     #[test]

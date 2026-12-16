@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -26,6 +27,53 @@ use crate::util::truncate::process_payload;
 
 static HTTP_CLIENT: Lazy<Client<HttpConnector, ReqBody>> =
     Lazy::new(|| Client::builder(TokioExecutor::new()).build_http());
+
+/// DASH0_NEXT: the invocation whose `/response` Lambda accepted, until the
+/// runtime asks for its next event.
+static RESPONDED: parking_lot::Mutex<Option<String>> = parking_lot::const_mutex(None);
+/// DASH0_NEXT: events handed to the runtime so far.
+static EVENTS_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// DASH0_NEXT: the runtime asks for its next event, so it wrote everything
+/// for the invocation it ran last: this waits until the tee stored those
+/// lines, so none is tagged with the next invocation, whether the last one
+/// answered, failed or was the init phase.
+///
+/// Then the invocation it answered last is over: an SDK flushes its spans
+/// before the runtime posts the answer. This marks it finished without
+/// waiting for Telemetry's `platform.runtimeDone`, which arrives a buffering
+/// window later. Only with the tee active, since otherwise the function's
+/// logs still come from Telemetry, and not for the first invocation, whose
+/// init duration only Telemetry reports. Errors keep the Telemetry path
+/// (`/error` is not recorded).
+///
+/// Awaited before the runtime's `/next` goes to Lambda: until then Lambda
+/// cannot hand out the next invocation, so every line is stored with this
+/// one and the next invocation's start cannot overtake this end. The runtime
+/// is idle in `/next` meanwhile; settling takes well under a millisecond.
+async fn finish_responded_invocation() {
+    let responded = RESPONDED.lock().take();
+    if !crate::extension::log_tee::is_active() {
+        return;
+    }
+    crate::extension::log_tee::settle_and_report().await;
+    let Some(id) = responded else {
+        return;
+    };
+    // A web server exports asynchronously after sending its HTTP response.
+    // Keep the Telemetry API buffering window for those spans.
+    if crate::config::user::is_web_adapter() || EVENTS_DELIVERED.load(Ordering::SeqCst) < 2 {
+        return;
+    }
+    crate::otlp::flusher::invocation_finished();
+    invocation_entry::mark_existing_finished(&id);
+}
 
 fn req_empty() -> ReqBody {
     Full::new(Bytes::new())
@@ -148,6 +196,7 @@ fn stream_response(res: Response<Incoming>) -> Response<ResBody> {
 pub async fn proxy_invocation_next(
     req: Request<Incoming>,
 ) -> Result<Response<ResBody>, hyper::Error> {
+    finish_responded_invocation().await;
     'getNext: loop {
         // track either initialization  -or-
         // how long it took to process the event and request next
@@ -173,6 +222,16 @@ pub async fn proxy_invocation_next(
         crate::stats::event_start();
 
         store_current_invocation_id(aws_request_id.as_str());
+        if crate::config::is_next() {
+            EVENTS_DELIVERED.fetch_add(1, Ordering::SeqCst);
+            // Telemetry's platform.start may arrive after the invocation ended.
+            let delivered_at = now_ms();
+            invocation_entry::update(&aws_request_id, |entry| {
+                if entry.start_time == 0.0 {
+                    entry.start_time = delivered_at;
+                }
+            });
+        }
         if let Some(trace_id) = response
             .headers()
             .get("lambda-runtime-trace-id")
@@ -203,13 +262,28 @@ pub async fn invocation_response_proxy(
     req: Request<Incoming>,
 ) -> Result<Response<ResBody>, hyper::Error> {
     let start = Instant::now();
+    let answered_at = now_ms();
     let invocation_id = extract_invocation_id_from_path(req.uri().path());
     let (parts, body) = req.into_parts();
     let body_bytes = body.collect().await?.to_bytes();
 
+    // Forward first: masking only feeds telemetry, and Lambda gets the
+    // unmasked bytes either way. The runtime waits for this handler's reply
+    // before it asks for the next event, so the result is still stored before
+    // the invocation ends.
+    let res = forward_to_runtime_api(parts, body_bytes.clone()).await;
     let return_payload = process_payload(&String::from_utf8_lossy(&body_bytes));
-    let res = forward_to_runtime_api(parts, body_bytes).await;
     if let Some(id) = invocation_id {
+        let accepted = res.as_ref().is_ok_and(|r| r.status().is_success());
+        if crate::config::is_next() && accepted {
+            // Telemetry's platform.runtimeDone may arrive after the export.
+            invocation_entry::update(&id, |entry| {
+                if entry.end_time == 0.0 {
+                    entry.end_time = answered_at;
+                }
+            });
+            *RESPONDED.lock() = Some(id.clone());
+        }
         if let Some(log) = build_payload_log(
             &return_payload,
             "lambda_return_value",
@@ -223,9 +297,10 @@ pub async fn invocation_response_proxy(
             });
         }
 
-        if is_auto_instrumented_disabled() {
+        // The adapter runs an instrumented HTTP server, not a Lambda handler.
+        if crate::config::user::is_web_adapter() || is_auto_instrumented_disabled() {
             if let Some(trace) =
-                build_synthetic_trace(&id, None, Some(return_payload.as_str()), &Vec::new())
+                build_synthetic_trace(&id, None, Some(return_payload.as_str()), &Vec::new(), None)
             {
                 invocation_entry::store_trace_by_id(&id, trace);
             }
@@ -246,7 +321,7 @@ pub async fn invocation_response_proxy(
 /// Forward a request whose body has already been buffered to bytes to the
 /// sandbox runtime API. Shared by `passthru_proxy` (which collects the
 /// `Incoming` body itself) and `invocation_response_proxy` (which needs the
-/// body buffered for masking before forwarding).
+/// body buffered to mask it after forwarding).
 async fn forward_to_runtime_api(
     parts: hyper::http::request::Parts,
     body_bytes: Bytes,
@@ -308,6 +383,66 @@ async fn forward_to_runtime_api(
     }
 }
 
+/// The adapter forwards these headers to the instrumented web server. Make
+/// its SERVER span a child of the handler we build on /response. Only change
+/// the forwarded copy, never the event captured for telemetry.
+fn web_adapter_event(id: &str, body: &[u8], xray: Option<&str>) -> Option<Bytes> {
+    use crate::otlp::http_attributes::{detect_http_event, header_str, resolve_headers};
+    use crate::otlp::span_link_extractor::{parse_amzn_trace_id, parse_traceparent};
+    use crate::util::parsers::{get_span_id_from_invocation_id, get_trace_id_from_invocation_id};
+    use serde_json::{json, Value};
+
+    let mut event: Value = serde_json::from_slice(body).ok()?;
+    detect_http_event(&event)?;
+    let upstream = header_str(resolve_headers(&event), "traceparent")
+        .filter(|s| s.starts_with("00-") && s.len() == 55)
+        .and_then(|s| {
+            let (trace, parent) = parse_traceparent(s)?;
+            let flags = u8::from_str_radix(s.rsplit('-').next()?, 16).ok()?;
+            Some((trace, parent, flags))
+        })
+        .filter(|(trace, parent, _)| trace != &[0; 16] && parent != &[0; 8]);
+    let (trace, parent, flags) = match upstream {
+        Some((trace, parent, flags)) => (trace, Some(hex::encode(parent)), flags),
+        None => match xray.and_then(parse_amzn_trace_id) {
+            Some((trace, parent, sampled)) => (
+                trace,
+                (sampled || crate::config::user::is_xray_traces_enabled())
+                    .then(|| hex::encode(parent)),
+                1,
+            ),
+            None => (get_trace_id_from_invocation_id(id), None, 1),
+        },
+    };
+    let trace = hex::encode(trace);
+    let span = hex::encode(get_span_id_from_invocation_id(id));
+    let context = format!("00-{trace}-{span}-{flags:02x}");
+    if resolve_headers(&event).is_none() {
+        event["headers"] = json!({});
+    }
+    for field in ["headers", "multiValueHeaders"] {
+        if let Some(headers) = event.get_mut(field).and_then(Value::as_object_mut) {
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("traceparent"));
+            headers.insert(
+                "traceparent".into(),
+                if field == "headers" {
+                    json!(context)
+                } else {
+                    json!([context])
+                },
+            );
+        }
+    }
+    invocation_entry::get_or_create_root_span_id(id);
+    invocation_entry::update(id, |entry| {
+        entry.trace_id = Some(trace);
+        entry.span_id = Some(span);
+        entry.parent_span_id = parent;
+        entry.sampled = flags & 1 != 0;
+    });
+    serde_json::to_vec(&event).ok().map(Bytes::from)
+}
+
 async fn validate_and_mangle_next_event(
     _aws_request_id: Arc<String>,
     response: Response<Incoming>,
@@ -329,8 +464,8 @@ async fn validate_and_mangle_next_event(
     // corrupts structural fields like HTTP API v2's `routeKey` (case-
     // insensitive match on the default `.*key.*` rule), which would
     // otherwise leak the mask placeholder into http.route.
-    let (http_request_attributes, http_span_name) =
-        crate::otlp::span_mutations::extract_http_request_data_from_raw_event(&body_bytes);
+    let (raw_event_attributes, http_span_name) =
+        crate::otlp::span_mutations::extract_raw_event_data(&body_bytes);
 
     let payload = process_payload(&String::from_utf8_lossy(&body_bytes));
 
@@ -344,14 +479,24 @@ async fn validate_and_mangle_next_event(
     );
     invocation_entry::update(&_aws_request_id, |entry| {
         entry.event_payload = Some(payload);
-        entry.http_request_attributes = http_request_attributes;
+        entry.raw_event_attributes = raw_event_attributes;
         entry.http_span_name = http_span_name;
         if let Some(log) = event_log {
             entry.push_log(log);
         }
     });
 
-    // Reconstruct the response with the same parts and body
+    if crate::config::user::is_web_adapter() && !is_auto_instrumented_disabled() {
+        let xray = parts
+            .headers
+            .get("lambda-runtime-trace-id")
+            .and_then(|h| h.to_str().ok());
+        if let Some(event) = web_adapter_event(&_aws_request_id, &body_bytes, xray) {
+            let mut parts = parts;
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+            return Ok(Response::from_parts(parts, full_body(event)));
+        }
+    }
     let response = Response::from_parts(parts, full_body(body_bytes));
 
     Ok(response)
@@ -871,6 +1016,74 @@ mod tests {
         );
 
         std::env::remove_var("DASH0_ENABLE_API_GATEWAY_SPAN_NAME");
+        invocation_entry::remove(invocation_id);
+    }
+
+    /// The `records` map of a Kafka event is keyed by `<topic>-<partition>`,
+    /// so the default `.*key.*` rule masks a topic such as `api-keys` in the
+    /// stored payload. The messaging attributes must still be correct.
+    #[tokio::test]
+    #[serial]
+    async fn kafka_round_trip_keeps_messaging_attributes_of_a_masked_topic() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let invocation_id = "test-kafka-masked-topic-req-id";
+        let record = serde_json::json!({
+            "topic": "api-keys", "partition": 0, "offset": 15, "timestamp": 1545084650987_i64,
+            "timestampType": "CREATE_TIME", "value": "SGVsbG8=", "headers": []
+        });
+        let event_body = serde_json::json!({
+            "eventSource": "SelfManagedKafka",
+            "bootstrapServers": "broker-1:9092",
+            "records": { "api-keys-0": [record.clone(), record.clone(), record] }
+        })
+        .to_string();
+
+        let sandbox_addr = queue_sandbox_event(event_body, invocation_id.to_string()).await;
+        std::env::set_var("AWS_LAMBDA_RUNTIME_API", &sandbox_addr);
+        let extension_addr = spawn_extension_dispatcher().await;
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+        let next_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "http://{}/2018-06-01/runtime/invocation/next",
+                extension_addr
+            ))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(client.request(next_req).await.unwrap().status(), 200);
+
+        let stored_event_payload = invocation_entry::get_event_payload(invocation_id)
+            .expect("event payload should be stored after /next");
+        assert!(
+            stored_event_payload.contains(r#""api-keys-0":"****""#),
+            "expected the records of topic api-keys to be masked, got: {stored_event_payload}"
+        );
+
+        let traces_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/2018-06-01/traces", extension_addr))
+            .header("content-type", "application/x-protobuf")
+            .body(Full::new(Bytes::from(otlp_trace_body_for(invocation_id))))
+            .unwrap();
+        assert_eq!(client.request(traces_req).await.unwrap().status(), 200);
+
+        let entry = invocation_entry::get(invocation_id)
+            .expect("invocation entry should exist after the round trip");
+        assert_eq!(
+            find_string_attr(&entry.handler_attributes, "messaging.destination.name"),
+            Some("api-keys".to_string())
+        );
+        assert_eq!(
+            find_int_attr(&entry.handler_attributes, "messaging.batch.message_count"),
+            Some(3)
+        );
+        assert_eq!(
+            find_string_attr(&entry.handler_attributes, "faas.trigger"),
+            Some("SelfManagedKafka".to_string())
+        );
+
         invocation_entry::remove(invocation_id);
     }
 }

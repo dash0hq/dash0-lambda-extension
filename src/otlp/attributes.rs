@@ -13,6 +13,14 @@ pub const FAAS_INVOCATION_ID: &str = "faas.invocation_id";
 pub const FAAS_TRIGGER: &str = "faas.trigger";
 pub const FAAS_INIT_DURATION: &str = "faas.init_duration";
 
+// Messaging attributes
+pub const MESSAGING_SYSTEM: &str = "messaging.system";
+pub const MESSAGING_OPERATION_TYPE: &str = "messaging.operation.type";
+pub const MESSAGING_OPERATION_NAME: &str = "messaging.operation.name";
+pub const MESSAGING_DESTINATION_NAME: &str = "messaging.destination.name";
+pub const MESSAGING_DESTINATION_PARTITION_ID: &str = "messaging.destination.partition.id";
+pub const MESSAGING_BATCH_MESSAGE_COUNT: &str = "messaging.batch.message_count";
+
 // Exception attributes
 pub const EXCEPTION_TYPE: &str = "exception.type";
 pub const EXCEPTION_MESSAGE: &str = "exception.message";
@@ -47,6 +55,13 @@ pub const DASH0_FAAS_EVENT_BRIDGE_SOURCE: &str = "dash0.faas.event_bridge_source
 pub const DASH0_FAAS_EVENT_BRIDGE_DETAIL_TYPE: &str = "dash0.faas.event_bridge_detail_type";
 pub const DASH0_FAAS_PAYLOAD_TYPE: &str = "dash0.faas.payload_type";
 pub const DASH0_FAAS_X_AMZN_TRACE_ID: &str = "dash0.faas.x_amzn_trace_id";
+/// The runtime channel a log tee record is about: `stdout`, `stderr` or `log_fd`.
+pub const DASH0_FAAS_LOG_CHANNEL: &str = "dash0.faas.log_channel";
+/// Bytes of function logs the log tee did not export during an invocation.
+pub const DASH0_FAAS_LOG_DROPPED_BYTES: &str = "dash0.faas.log_dropped_bytes";
+/// Length of a function log line the log tee cut to 1 MiB, in bytes. Only on
+/// cut records.
+pub const DASH0_FAAS_LOG_ORIGINAL_BYTES: &str = "dash0.faas.log_original_bytes";
 
 // Dash0 trigger chain attributes
 pub const DASH0_TRIGGER_CHAIN_DEPTH: &str = "dash0.trigger.chain.depth";

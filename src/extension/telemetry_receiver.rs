@@ -28,6 +28,10 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
         body_text
     );
 
+    // DASH0_NEXT: the event loop builds the spans of finished invocations, so
+    // this handler only records which invocations finished.
+    let next = crate::config::is_next();
+    let mut finished_ids: Vec<String> = Vec::new();
     let mut runtime_done = false;
     if let Ok(mut logs) =
         serde_json::from_str::<Vec<crate::state::invocation_data::TelemetryLog>>(&body_text)
@@ -37,10 +41,20 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
         for log in &logs {
             if log.r#type == "platform.runtimeDone" {
                 runtime_done = true;
-                crate::otlp::flusher::invocation_finished();
+                // DASH0_NEXT may have finished it already, while the next one runs.
+                let already_finished = next
+                    && log
+                        .invocation_id
+                        .as_deref()
+                        .is_some_and(invocation_entry::is_finished);
+                if !already_finished {
+                    crate::otlp::flusher::invocation_finished();
+                }
                 if let Some(id) = &log.invocation_id {
                     let is_error = error_invocation_ids.iter().any(|(eid, _)| eid == id);
-                    if !is_error {
+                    if next {
+                        finished_ids.push(id.clone());
+                    } else if !is_error {
                         crate::otlp::span_mutations::build_missing_handler_span(id);
                         create_supplementary_spans(id, true);
                     }
@@ -63,6 +77,10 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
                 // Buffer full: keep only the few platform records.
                 logs.retain(|log| log.r#type.starts_with("platform."));
             }
+            if crate::extension::log_tee::is_active() {
+                // The tee already stored the runtime's output, sooner.
+                logs.retain(|log| log.r#type != "function");
+            }
             crate::state::invocation_entry::store_telemetry_logs(logs);
             crate::otlp::flusher::stored();
         }
@@ -71,6 +89,35 @@ pub async fn telemetry(req: Request<Incoming>) -> Result<Response<ResBody>, hype
             "[{}] Failed to deserialize telemetry logs from body",
             crate::log_prefix()
         );
+    }
+
+    if next {
+        // Lambda may reset the environment right after this batch is answered
+        // (an import error, a timeout, running out of memory), so errors are
+        // exported here, before the answer, as in the default mode. Each error
+        // is claimed once, so a repeated runtimeDone, in this batch or in one
+        // that arrives during the export, exports nothing.
+        let claimed: Vec<(String, String)> = error_invocation_ids
+            .iter()
+            .filter(|(id, _)| invocation_entry::claim_error_export(id))
+            .cloned()
+            .collect();
+        if !claimed.is_empty() {
+            // The failed invocation's last lines may still be in the tee.
+            crate::extension::log_tee::settle_and_report().await;
+            crate::otlp::exporter::flush_runtime_errors(&claimed).await;
+        }
+        // Only after the batch's logs are stored: finishing lets the event
+        // loop export and freeze the environment. An error claimed by another
+        // batch is finished by that batch, once its export is out.
+        for id in finished_ids {
+            let is_error = error_invocation_ids.iter().any(|(eid, _)| *eid == id);
+            if is_error && !claimed.iter().any(|(cid, _)| *cid == id) {
+                continue;
+            }
+            invocation_entry::mark_finished(&id, is_error);
+        }
+        return Ok(Response::builder().status(200).body(empty_body()).unwrap());
     }
 
     if !error_invocation_ids.is_empty() {

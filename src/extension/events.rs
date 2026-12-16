@@ -54,6 +54,11 @@ fn handle_invoke_event(json: &serde_json::Value) {
             // carries it for debugging.
             state::invocation_entry::update(request_id, |entry| {
                 entry.x_amzn_trace_id = Some(trace_value.to_string());
+                // The adapter may already have received the HTTP trace context
+                // through /next before the extension receives INVOKE.
+                if crate::config::user::is_web_adapter() && entry.trace_id.is_some() {
+                    return;
+                }
                 if let Some((trace_id_bytes, parent_span_id_bytes, sampled)) = parsed {
                     let parent_span_id = hex::encode(&parent_span_id_bytes);
                     entry.trace_id = Some(hex::encode(&trace_id_bytes));
@@ -98,10 +103,41 @@ async fn flush_if_needed(
     if is_invocation_end {
         // on shutdown/spindown wait for logs to arrive
         tokio::time::sleep(Duration::from_millis(200)).await;
-    } else {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if crate::config::is_next() {
+        crate::extension::log_tee::settle_and_report().await;
+        finalize_finished_invocations();
     }
     crate::otlp::exporter::flush(invocation_id).await;
+    crate::state::invocation_entry::delete_done_invocations();
+}
+
+/// DASH0_NEXT: builds the spans of every successful invocation that finished
+/// since the last call, once each. Runs only in the event loop, after INVOKE
+/// was handled, so the trace context from INVOKE is always known. The
+/// Telemetry receiver exports error invocations itself.
+fn finalize_finished_invocations() {
+    for id in crate::state::invocation_entry::take_finalizable() {
+        crate::otlp::span_mutations::build_missing_handler_span(&id);
+        crate::otlp::span_creation::create_supplementary_spans(&id, true);
+    }
+}
+
+/// DASH0_NEXT: waits until this invocation finished, whichever signal arrives
+/// first or arrived already, then builds its spans and exports.
+async fn wait_for_invocation_finished(invocation_id: &str) {
+    let limit = Duration::from_secs(900); // 15 minutes, the maximum Lambda duration
+    if !crate::state::invocation_entry::wait_until_finished(invocation_id, limit).await {
+        tracing::error!(
+            "[{}] Timeout waiting for invocation {} to finish",
+            crate::log_prefix_with("Extension"),
+            invocation_id
+        );
+        return;
+    }
+    crate::extension::log_tee::settle_and_report().await;
+    finalize_finished_invocations();
+    crate::otlp::exporter::flush(None).await;
     crate::state::invocation_entry::delete_done_invocations();
 }
 
@@ -222,7 +258,12 @@ pub async fn get_next() {
                 flush_if_needed(event_type, shutdown_reason.as_deref(), invocation_id).await;
 
                 if is_invoke && crate::config::is_send_on_invocation_end() {
-                    wait_for_runtime_done().await;
+                    match invocation_id {
+                        Some(id) if crate::config::is_next() => {
+                            wait_for_invocation_finished(id).await
+                        }
+                        _ => wait_for_runtime_done().await,
+                    }
                 }
             }
         }

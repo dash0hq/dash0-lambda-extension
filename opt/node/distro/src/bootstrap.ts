@@ -223,7 +223,8 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
         propagators: [
           new Dash0W3CTraceContextPropagator(),
           new W3CBaggagePropagator(),
-          new AWSXRayLambdaPropagator(),
+          // The adapter sends both headers; X-Ray would replace the handler's traceparent.
+          ...(process.env._DASH0_WEB_ADAPTER === 'true' ? [] : [new AWSXRayLambdaPropagator()]),
         ],
       }),
     });

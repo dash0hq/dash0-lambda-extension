@@ -15,4 +15,4 @@ if { [ -z "$DASH0_DISABLE_AUTO_INSTRUMENTATION" ] || [ "${DASH0_DISABLE_AUTO_INS
   export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS} -javaagent:/opt/java/lib/dash0-opentelemetry.jar"
 fi
 
-exec "${args[@]}"
+start_runtime "${args[@]}"

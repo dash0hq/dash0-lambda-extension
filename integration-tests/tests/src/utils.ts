@@ -101,13 +101,18 @@ export const invokeFunction = async (
 
     if (!invocationEnd) {
         await delay(4000);
-        await lambdaClient.send(
-            new InvokeCommand({
-                FunctionName: functionName,
-                InvocationType: 'RequestResponse',
-                Payload: Buffer.from(payload),
-            })
-        );
+        // The Telemetry API delivers the first invocation's last events (runtimeDone, report, late logs)
+        // only when the second one thaws the environment, which can be after the second INVOKE flush.
+        // The third INVOKE flush sends them.
+        for (let i = 0; i < 2; i++) {
+            await lambdaClient.send(
+                new InvokeCommand({
+                    FunctionName: functionName,
+                    InvocationType: 'RequestResponse',
+                    Payload: Buffer.from(payload),
+                })
+            );
+        }
     }
 
     expect(response.StatusCode).toBeLessThan(300);
@@ -505,13 +510,17 @@ export const checkMetrics = async ({
     functionName,
     metricNames,
     metricType = 'histogram',
+    requireResourceId = false,
 }: {
     functionName: string;
     metricNames: string[];
     // Value of the otel_metric_type label; pass '' to omit the type matcher.
     metricType?: string;
+    // Also require the function ARN as cloud.resource_id on the metric's resource.
+    requireResourceId?: boolean;
 }): Promise<void> => {
     const typeMatcher = metricType ? ` otel_metric_type = "${metricType}",` : '';
+    const resourceIdMatcher = requireResourceId ? ` cloud_resource_id =~ ".*:function:${functionName}",` : '';
     for (const metricName of metricNames) {
         let found = false;
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -523,7 +532,7 @@ export const checkMetrics = async ({
                     start: 'now-10m',
                     end: 'now',
                     step: '1m',
-                    query: `{otel_metric_name = "${metricName}",${typeMatcher} service_name = "${functionName}"}`,
+                    query: `{otel_metric_name = "${metricName}",${typeMatcher}${resourceIdMatcher} service_name = "${functionName}"}`,
                 });
                 const response = await fetch(DASH0_ENDPOINT + 'prometheus/api/v1/query_range', {
                     method: 'POST',
@@ -584,8 +593,11 @@ export const runAllTests = (scenario: string, runtimes: readonly string[], verif
     const invocationEndValues = [true, false] as const;
     const tracedValues = [true, false] as const;
 
+    const latestRuntime = runtimes[runtimes.length - 1];
     for (const runtime of runtimes) {
-        for (const architecture of architectures) {
+        // The stack deploys the latest runtime once more with DASH0_NEXT=true, named "next" in the architecture slot.
+        const variants: readonly string[] = runtime === latestRuntime ? [...architectures, 'next'] : architectures;
+        for (const architecture of variants) {
             for (const invocationEnd of invocationEndValues) {
                 for (const traced of tracedValues) {
                     const invocationEndLabel = invocationEnd ? 'true' : 'false';

@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 import requests
 
 def handler(event, context):
@@ -17,6 +18,9 @@ def handler(event, context):
     print(json.dumps({"level": "error", "jsonSeverity": "inferred"}))
     # The logging method sets the level (as CloudWatch shows it); a JSON `level` inside is ignored.
     logging.error(json.dumps({"level": "info", "loggingMethod": "error"}))
+
+    # Gives the extension time to receive the logs and metrics before the invocation ends.
+    time.sleep(1)
 
     return {
         'statusCode': 200,

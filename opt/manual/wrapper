@@ -7,4 +7,4 @@ setup_otel_env
 write_env_vars
 
 
-exec "${args[@]}"
+start_runtime "${args[@]}"

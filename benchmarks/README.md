@@ -176,3 +176,24 @@ A separate loopback HTTPS receiver inside the 256 MB x86_64 functions tested del
 An initial receiver certificate incorrectly had `CA:true`; the TLS client rejected it before requests arrived. Regenerating the test end-entity certificate with `CA:false` fixed that fixture failure. Those failed setup calls are excluded from the 14 corrected cases.
 
 Configuration rollover did not produce a matching Extensions API `SHUTDOWN` event or drain the deliberately buffered fixture within the initial 35-second observation window. During cleanup, two actual `spindown` events were captured for earlier parallel 256 MB arm64 environments. One log stream matched an initially buffered pilot, whose four spans, four SDK logs, four function logs and handler were subsequently verified in Dash0. This is limited real-shutdown delivery evidence. No timestamped export completion was retained to prove the shutdown deadline, and low-memory shutdown under backpressure was not exercised. Those remain open release checks; the targeted staging run also does not replace the repository's deployed language-distro integration suites.
+
+## Log tee load benchmark (DASH0_NEXT)
+
+Checks that the log tee never slows the runtime's output to CloudWatch. A Python process starts through the wrapper's `setup_log_tee` and floods 1 KiB stdout lines and RIC log frames; the test drains the original channels like Lambda does and counts every byte. Runs locally, no AWS account needed:
+
+```bash
+cargo test --release --test log_tee_load -- --ignored --nocapture
+# options: TEE_LOAD_MB=10,40,80  TEE_LOAD_RATE_MBPS=80  TEE_LOAD_SCENARIOS=tee
+```
+
+The tee's reader threads only read and forward. Parsing and storing run on separate threads behind a bounded queue; when they fall behind, the copies sent to Dash0 are dropped, never the bytes going to CloudWatch.
+
+Results on an 8-vCPU orb, 2026-12-09:
+
+| Flood | Runtime write speed, no tee → tee | Bytes at the original channels | Lines exported to Dash0 |
+|---|---|---|---|
+| 10–80 MB, unpaced (450–980 MB/s), exports working or blocked | unchanged (within run-to-run noise) | all, in every run | 25–80 % (copy queue full) |
+| 40 MB paced at 10, 20, 40, 80 MB/s | unchanged | all | all |
+| 40 MB paced at 160 MB/s | unchanged | all | 99.4 % |
+
+The extension spent about 11 ms of CPU per MB of logs, and its peak RSS reached 27–41 MB at 40 MB paced and up to 91 MB for an unpaced 80 MB flood.

@@ -176,7 +176,8 @@ def init() -> Dict[str, Any]:
 
     trace.set_tracer_provider(tracer_provider)
 
-    AwsLambdaInstrumentor().instrument(meter_provider=_GlobalMeterProviderFlush())
+    if os.getenv("_DASH0_WEB_ADAPTER") != "true":
+        AwsLambdaInstrumentor().instrument(meter_provider=_GlobalMeterProviderFlush())
 
     return {"tracer_provider": tracer_provider}
 

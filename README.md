@@ -13,6 +13,7 @@ An extension for capturing observability data from AWS Lambda invocations and sh
 - [Manual Instrumentation](#manual-instrumentation)
 - [Extend Instrumentation](#extend-instrumentation)
   - [Node.js](#nodejs)
+- [AWS Lambda Web Adapter](#aws-lambda-web-adapter)
 - [Enrichment Attributes](#enrichment-attributes)
   - [Span Attributes](#span-attributes)
   - [Log Attributes](#log-attributes)
@@ -63,7 +64,7 @@ The extension layers are published to the following AWS regions:
 
 ### Required
 
-* `AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper` - This environment variable must be set in order to enable tracing. If this environment variable will not be set, only logs will be collected.
+* `AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper` enables tracing on managed runtimes. If your function uses the [AWS Lambda Web Adapter](#aws-lambda-web-adapter), also configure the adapter's Runtime API proxy.
 
 * `DASH0_ENDPOINT` - The integration endpoint for you organization in Dash0, i.e. `https://ingress.eu-west-1.aws.dash0.com:4318`.
 
@@ -83,6 +84,10 @@ The extension layers are published to the following AWS regions:
 
   Within a flush, traces, OTLP logs, Lambda telemetry logs, and metrics are exported concurrently as separate OTLP requests, with up to four requests in flight. The flush waits for every export, including retries, to finish. Each stream still sends its chunks sequentially. Concurrent exports need more working memory than sequential exports; see the [export benchmarks](benchmarks/README.md#high-volume-export-hardening).
 
+  With `DASH0_NEXT`, the final flush can overlap one early flush if their combined estimated size fits within `DASH0_MAX_BUFFER_SIZE`. This allows up to eight requests in flight. The later batch can arrive first. The extension waits for both batches, including retries, before it finishes the invocation.
+
+  If the log tee is still parsing a burst when the final flush starts, parsing continues during export. The extension gives the parser up to one second from the start of the final flush, then sends any remaining parsed lines. That last send can add another network round trip. If the parser misses the deadline, the extension logs a warning and lines may arrive on a later invocation.
+
 * `DASH0_EXTENSION_LOG_LEVEL` - Log level for the extension itself. Valid values: `trace`, `debug`, `info`, `warn`, `error`. Default: `warn`.
 
 * `DASH0_DISTRO_DEBUG` - When set to true, additional logs related to tracing and auto-instrumentation will be emitted. Default: `false`.
@@ -90,6 +95,7 @@ The extension layers are published to the following AWS regions:
 * `DASH0_FLUSH_THRESHOLD` - Buffered telemetry (traces, logs and metrics together), in KB, that triggers a send while the invocation is still running. Default: `2048`.
 * `DASH0_FLUSH_INTERVAL` - Longest time, in milliseconds, that buffered telemetry waits while the invocation is still running. `0` turns off time-based flushing. Default: `10000`. Short invocations reach neither limit and are sent once at invocation end. Function logs of a running invocation are sent once the extension knows the trace and span they link to (in the default mode, when the first span of the invocation arrives); until then they stay buffered, up to `DASH0_FLUSH_THRESHOLD`.
 * `DASH0_MAX_BUFFER_SIZE` - Limit, in KB, for queued telemetry. Telemetry received while the buffer is full is dropped and the extension logs a warning. This is not a limit on total extension memory: batches already being exported, encoding/compression buffers, and connections also consume memory. Default: 10% of the function memory, between 8 MiB and 64 MiB.
+* `MIMALLOC_*` - The extension allocates with [mimalloc](https://github.com/microsoft/mimalloc). The layer sets `MIMALLOC_ALLOW_THP=0`, `MIMALLOC_ARENA_EAGER_COMMIT=0`, `MIMALLOC_PURGE_DELAY=0` and `MIMALLOC_PAGE_COMMIT_ON_DEMAND=1` for the extension to keep its memory low; a `MIMALLOC_*` variable set on the function overrides them, for the extension too.
 * `DASH0_REQUEST_TIMEOUT` - Timeout in milliseconds for HTTP requests to the backend. Default: `2000`.
 
 * `DASH0_CREATE_PAYLOAD_LOG_RECORDS` - When set to `true` (the default), the extension creates `dash0_payload` log records for the Lambda event, the return value, and HTTP request and response bodies. HTTP bodies are taken off their spans in both modes; other captured payloads, such as messaging, RPC and database attributes, stay on their spans. Set to `false` to disable these logs. Default: `true`.
@@ -100,7 +106,26 @@ The extension layers are published to the following AWS regions:
 
 * `DASH0_DISABLE_TELEMETRY_TRACES` - When set to `true`, disables both auto-instrumentation and any synthetic spans created by the extension (including error-path synthetic traces). Stronger than `DASH0_DISABLE_AUTO_INSTRUMENTATION`, which only disables auto-instrumentation while still emitting synthetic spans. Default: `false`.
 
+* `DASH0_NEXT` - Preview. When set to `true`, turns on the extension's next invocation-tracking behavior, which is still in development and may change between releases. Today it:
+  * tracks the end of each invocation separately, so a late or repeated `platform.runtimeDone` event no longer drops or duplicates spans;
+  * captures function logs live through the wrapper (the log tee) instead of from the Lambda Telemetry API. The wrapper sends the runtime's stdout, stderr and log channel through the extension, which forwards every byte unchanged, so CloudWatch still receives all logs. Logs reach the extension within about a millisecond and are attributed to the invocation the runtime is handling. Functions without the wrapper keep using the Telemetry API.
+  * with the log tee, ends a successful warm invocation as soon as the runtime asks for its next event, instead of waiting for the Telemetry API's `platform.runtimeDone`. This cuts the time the extension adds after the handler returns by about 50 ms. The first invocation of an execution environment and failed invocations still wait for the Telemetry API.
+
+  `DASH0_NEXT` needs at least 256 MB of function memory. Lambda gives a function CPU in proportion to its memory, and at 128 MB the extension parsing logs competes with the handler: a function that logs 100 or more lines per invocation runs 20–35% longer than without `DASH0_NEXT`. Below 256 MB the extension logs a warning at startup and keeps working.
+
+  With the log tee, the function's output passes through the extension process. If the extension crashes or is killed, Lambda fails the invocation with `Extension.Crash`, and output the function writes after the crash is missing from CloudWatch. If the extension hangs without exiting, the function blocks once about 1 MiB of unread output has built up. Set `DASH0_DISABLE_LOG_TEE` if that risk is not acceptable.
+
+  The log tee exports each log line as one record of at most 1 MiB, the most Dash0 accepts. A longer line from the runtime's logger (`console.log`, Python `logging`, the Java `LambdaLogger`) keeps its first 1 MiB and its timestamp and drops the rest. Its record carries the line's full length in bytes as `dash0.faas.log_original_bytes`. A longer run of raw stdout or stderr without a newline is cut into records of 1 MiB. For comparison, Lambda splits lines into pieces of about 1 MB on their way to CloudWatch and drops the start of lines longer than about 4 MB.
+
+  When the extension falls behind and does not export some function logs, it exports a `WARN` record with the invocation that names how many bytes are missing (attribute `dash0.faas.log_dropped_bytes`). If the log tee stops copying a channel, the extension exports one `ERROR` record naming that channel (attribute `dash0.faas.log_channel`). The function logs from that channel stay out of Dash0 until Lambda recycles the execution environment. CloudWatch receives every byte in both cases.
+
+  Default: `false`.
+
+* `DASH0_DISABLE_LOG_TEE` - When set to `true` together with `DASH0_NEXT`, turns off the log tee and collects function logs from the Telemetry API as without `DASH0_NEXT`. Default: `false`.
+
 * `DASH0_DATASET` - When set, the extension adds a `Dash0-Dataset` header to all OTLP export requests, routing telemetry to the specified dataset in the Dash0 backend.
+
+* `SSL_CERT_FILE` / `SSL_CERT_DIR` - The CA certificates the extension trusts for its HTTPS connections (exports to Dash0 and the Secrets Manager token fetch). By default it reads only the system CA bundle file, such as `/etc/ssl/certs/ca-certificates.crt`, and does not scan the certificate directories. If you trust a custom CA, for example for a proxy in a container image, add it to the bundle with `update-ca-certificates` or `update-ca-trust`, or point `SSL_CERT_FILE` or `SSL_CERT_DIR` at it. When either variable is set, the extension uses only those locations.
 
 * `DASH0_XRAY_TRACES_ENABLED` - When set to `true`, the extension preserves the original X-Ray trace context instead of creating supplementary spans. Use this when AWS X-Ray active tracing is enabled on the Lambda function and X-Ray traces reach Dash0. Function logs then link to the Lambda function segment from X-Ray. Lambda records that segment only for sampled requests with active tracing; otherwise, for example with PassThrough tracing behind a traced API Gateway, logs link to the handler span. Default: `false`.
 
@@ -241,6 +266,23 @@ The hooks have the same names and signatures as in the [OpenTelemetry Lambda lay
 - The upstream layer marks both hooks as deprecated in favor of `configureSdk`. This layer doesn't support `configureSdk`, or upstream's other hooks.
 
 
+## AWS Lambda Web Adapter
+
+For ZIP functions on managed runtimes, configure the layers in AWS or your infrastructure code. The Dash0 UI doesn't configure the adapter proxy yet. Keep the adapter's default buffered response mode.
+
+Keep the [AWS Lambda Web Adapter layer](https://github.com/aws/aws-lambda-web-adapter) and the existing handler (for example, `run.sh`). Attach the Dash0 layer for your runtime. In addition to the [endpoint and credentials](#required), replace `/opt/bootstrap` with `/opt/wrapper` and set the proxy **on the Lambda function**:
+
+```bash
+AWS_LAMBDA_EXEC_WRAPPER=/opt/wrapper
+AWS_LWA_LAMBDA_RUNTIME_API_PROXY=127.0.0.1:9009
+```
+
+Dash0 detects the adapter, loads the Node.js preload, Python startup hook or Java agent, then runs `/opt/bootstrap`. Keep the environment intact in your startup script. The [manual layer](#manual-instrumentation) requires your own application SDK.
+
+If application spans are missing, check that the wrapper is `/opt/wrapper`, not `/opt/bootstrap`. If invocation details are missing, check the proxy setting. The adapter runs in a separate process, so setting it in `run.sh` is too late. `AWS_LWA_PORT` is the web server's port, not the proxy port.
+
+See [Web Adapter troubleshooting](docs/web-adapter.md) for startup examples, trace checks, and how to remove Dash0 without breaking the server.
+
 ## Enrichment Attributes
 
 The extension enriches telemetry data with additional attributes beyond what the auto-instrumentation provides.
@@ -303,10 +345,15 @@ The following attributes are added to spans by the extension (if relevant):
 | Attribute | Type | Description |
 |---|---|---|
 | `faas.invocation_id` | string | The AWS request ID of the current invocation. |
-| `faas.trigger` | string | The event source that triggered the Lambda (e.g., `aws:sqs`, `aws:dynamodb`, `aws:event_bridge`). Extracted from the event payload. |
+| `faas.trigger` | string | The event source that triggered the Lambda (e.g., `aws:sqs`, `aws:dynamodb`, `aws:event_bridge`, `aws:kafka`, `SelfManagedKafka`). Extracted from the event payload. |
 | `faas.init_duration` | double | The cold start initialization duration in milliseconds. Only present on cold start invocations. |
-| `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS). |
-| `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN). |
+| `dash0.faas.record_count` | int | The number of records in a batch event (SQS, DynamoDB Streams, Kinesis, SNS, Kafka). |
+| `dash0.faas.trigger_arn` | string | The ARN of the event source (e.g., SQS queue ARN, DynamoDB stream ARN, SNS topic ARN, MSK cluster ARN). |
+| `messaging.system` | string | `kafka`. Amazon MSK- and self-managed Kafka-triggered invocations only. |
+| `messaging.operation.type`, `messaging.operation.name` | string | `process`. Kafka-triggered invocations only. |
+| `messaging.destination.name` | string | The Kafka topic. Kafka-triggered invocations only, and only when every record in the batch is from the same topic. |
+| `messaging.destination.partition.id` | string | The Kafka partition. Kafka-triggered invocations only, and only when every record in the batch is from the same topic and partition. |
+| `messaging.batch.message_count` | int | The number of records in the batch, across all partitions. Kafka-triggered invocations only, including batches of one record. |
 | `dash0.faas.event_bridge_source` | string | The `source` field from an EventBridge event. |
 | `dash0.faas.event_bridge_detail_type` | string | The `detail-type` field from an EventBridge event. |
 | `http.request.method` | string | The HTTP method. API Gateway- and ALB-triggered invocations only. |

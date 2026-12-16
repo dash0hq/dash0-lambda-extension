@@ -48,6 +48,13 @@ public class HelloHandler implements RequestHandler<Object, String> {
         // Text-format Java logs carry no level prefix, so only the JSON `level` field carries severity.
         context.getLogger().log("{\"level\":\"error\",\"jsonSeverity\":\"inferred\"}");
 
+        // Gives the extension time to receive the logs and metrics before the invocation ends.
+        try {
+            Thread.sleep(1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+
         return "Hello World from Java Lambda!";
     }
 }

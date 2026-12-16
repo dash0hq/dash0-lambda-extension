@@ -28,7 +28,7 @@ pub enum HttpEventKind {
     Alb,
 }
 
-fn string_kv(key: &str, value: String) -> KeyValue {
+pub(crate) fn string_kv(key: &str, value: String) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {
@@ -37,7 +37,7 @@ fn string_kv(key: &str, value: String) -> KeyValue {
     }
 }
 
-fn int_kv(key: &str, value: i64) -> KeyValue {
+pub(crate) fn int_kv(key: &str, value: i64) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {
@@ -102,7 +102,7 @@ pub fn resolve_headers(json_val: &Value) -> Option<&Value> {
 /// Looks up a single header value, tolerating both the string-valued
 /// (`headers`) and array-valued (`multiValueHeaders`) shapes. ALB lower-cases
 /// request header names, but the match is case-insensitive regardless.
-fn header_str<'a>(headers: Option<&'a Value>, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: Option<&'a Value>, name: &str) -> Option<&'a str> {
     let obj = headers?.as_object()?;
     let value = obj.get(name).or_else(|| {
         obj.iter()

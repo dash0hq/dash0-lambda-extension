@@ -6,16 +6,19 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use http_body_util::Full;
 use hyper::{header, Request, Uri};
-use once_cell::sync::Lazy;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::KeyValue;
+use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use tokio::sync::Mutex;
 
 use crate::config::{get_dash0_dataset, request_retries, request_timeout_ms};
+use crate::extension::log_tee::PendingLogs;
 use crate::otlp::log_mutations::map_logs_to_otlp;
 use crate::otlp::resources::get_resources_attributes;
 use crate::route::{ReqBody, HTTPS_CLIENT};
 use crate::state::invocation_data::{
-    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace,
+    take_logs, take_metrics, StoredLog, StoredMetric, StoredTrace, TelemetryLog,
 };
 use crate::state::invocation_entry::telemetry_log_size;
 use crate::util::parsers::parse_otlp_endpoint;
@@ -26,23 +29,41 @@ use crate::util::parsers::parse_otlp_endpoint;
 /// one chunk at a time; an individual oversized item is not split.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-/// Serializes flushes, so a flush at invocation end waits for an early flush
-/// that is still sending.
-static FLUSH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Always acquire FLUSH before EARLY. The background worker releases FLUSH
+/// once it owns its batch, but holds EARLY through the last HTTP retry.
+/// The size is meaningful only while EARLY is held by that worker.
+static FLUSH: Mutex<usize> = Mutex::const_new(0);
+static EARLY: Mutex<()> = Mutex::const_new(());
+/// Only one chunk at a time needs scratch space for decoding and compression.
+static ENCODE: Mutex<()> = Mutex::const_new(());
 
-/// Wait for any earlier flush, then export all signals concurrently. Each
-/// stream still sends its chunks sequentially to bound in-flight requests.
 pub async fn flush(exclude_invocation_id: Option<&str>) {
-    let _guard = FLUSH_LOCK.lock().await;
+    let early_bytes = FLUSH.lock().await;
+    // Preserve serialization for legacy and invocation-start flushes. Under
+    // pressure wait rather than encoding two batches beyond the buffer budget.
+    if !crate::config::is_next() || exclude_invocation_id.is_some() {
+        drop(EARLY.lock().await);
+    }
+    let pending = if exclude_invocation_id.is_none() {
+        PendingLogs::capture()
+    } else {
+        None
+    };
     let traces = crate::state::invocation_entry::take_all_traces();
     let logs = crate::state::invocation_entry::take_all_telemetry_logs(exclude_invocation_id);
-    send_signals(traces, logs).await;
+    let batch = Batch::take(traces, logs);
+    if EARLY.try_lock().is_err() && *early_bytes + batch.bytes() > crate::config::max_buffer_bytes()
+    {
+        drop(EARLY.lock().await);
+    }
+    batch.send_final(pending).await;
 }
 
 /// Build crash/timeout spans and export under the same lock as ordinary and
 /// background flushes, so invocation completion cannot outrun these exports.
 pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
-    let _guard = FLUSH_LOCK.lock().await;
+    let _guard = FLUSH.lock().await;
+    drop(EARLY.lock().await);
     let mut traces = crate::state::invocation_entry::take_all_traces();
     for (invocation_id, error_type) in error_invocation_ids {
         match crate::otlp::span_mutations::build_synthetic_trace(
@@ -50,6 +71,7 @@ pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
             Some(error_type),
             None,
             &traces,
+            None,
         ) {
             Some(trace) => {
                 traces.push(trace);
@@ -66,15 +88,21 @@ pub async fn flush_runtime_errors(error_invocation_ids: &[(String, String)]) {
             ),
         }
     }
+    let pending = PendingLogs::capture();
     let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
-    send_signals(traces, logs).await;
+    Batch::take(traces, logs).send_final(pending).await;
 }
 
 /// Early flush while the invocation is still running: everything buffered,
 /// except the request with the handler span, which is still changed when the
 /// return value is captured.
 pub async fn flush_while_running() {
-    let _guard = FLUSH_LOCK.lock().await;
+    let mut early_bytes = FLUSH.lock().await;
+    let _early = EARLY.lock().await;
+    // A final flush may have won the lock after the worker woke up.
+    if !crate::otlp::flusher::invocation_running() {
+        return;
+    }
     let traces = crate::state::invocation_entry::take_flushable_traces();
     let mut ids: Vec<&String> = traces
         .iter()
@@ -88,19 +116,58 @@ pub async fn flush_while_running() {
     let logs = crate::state::invocation_entry::take_telemetry_logs_while_running(
         crate::config::flush_threshold_bytes(),
     );
-    send_signals(traces, logs).await;
+    let batch = Batch::take(traces, logs);
+    *early_bytes = batch.bytes();
+    drop(early_bytes);
+    batch.send().await;
 }
 
-async fn send_signals(
+struct Batch {
     traces: Vec<StoredTrace>,
-    logs: Vec<crate::state::invocation_data::TelemetryLog>,
-) {
-    tokio::join!(
-        send_traces(traces),
-        flush_otlp_logs(),
-        send_telemetry_logs_chunked(logs),
-        flush_metrics(),
-    );
+    logs: Vec<TelemetryLog>,
+    sdk_logs: Vec<StoredLog>,
+    metrics: Vec<StoredMetric>,
+}
+
+impl Batch {
+    fn take(traces: Vec<StoredTrace>, logs: Vec<TelemetryLog>) -> Self {
+        Self {
+            traces,
+            logs,
+            sdk_logs: take_logs(),
+            metrics: take_metrics(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.traces.iter().map(|t| t.body.len()).sum::<usize>()
+            + self.logs.iter().map(telemetry_log_size).sum::<usize>()
+            + self.sdk_logs.iter().map(|l| l.body.len()).sum::<usize>()
+            + self.metrics.iter().map(|m| m.body.len()).sum::<usize>()
+    }
+
+    async fn send_final(self, pending: Option<PendingLogs>) {
+        self.send().await;
+        // Lambda can freeze us as soon as this returns, even for an empty batch.
+        // Release both batches' memory before encoding any trailing lines.
+        drop(EARLY.lock().await);
+        if let Some(pending) = pending {
+            // Parsing continued during HTTP requests. Drain once, before the
+            // invocation's trace context is deleted and Lambda can freeze us.
+            pending.finish().await;
+            let logs = crate::state::invocation_entry::take_all_telemetry_logs(None);
+            send_telemetry_logs_chunked(logs).await;
+        }
+    }
+
+    async fn send(self) {
+        tokio::join!(
+            send_traces(self.traces),
+            send_otlp_logs(self.sdk_logs),
+            send_telemetry_logs_chunked(self.logs),
+            send_metrics(self.metrics),
+        );
+    }
 }
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -129,17 +196,21 @@ fn chunk_by_size<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
     chunks
 }
 
-async fn send_telemetry_logs_chunked(logs: Vec<crate::state::invocation_data::TelemetryLog>) {
+async fn send_telemetry_logs_chunked(logs: Vec<TelemetryLog>) {
     for chunk in chunk_by_size(logs, telemetry_log_size) {
-        send_telemetry_logs(&chunk).await;
+        send_request("/v1/logs", chunk.len(), "logs", || {
+            build_telemetry_request(chunk)
+        })
+        .await;
     }
 }
 
-async fn send_telemetry_logs(logs: &[crate::state::invocation_data::TelemetryLog]) {
-    let log_records = map_logs_to_otlp(logs);
+fn build_telemetry_request(logs: Vec<TelemetryLog>) -> Option<Vec<u8>> {
+    let log_records = map_logs_to_otlp(&logs);
+    drop(logs);
 
     if log_records.is_empty() {
-        return;
+        return None;
     }
 
     let resource_logs = ResourceLogs {
@@ -166,45 +237,29 @@ async fn send_telemetry_logs(logs: &[crate::state::invocation_data::TelemetryLog
         resource_logs: vec![resource_logs],
     };
 
-    let body = export_request.encode_to_vec();
-
-    let _ = send_request("/v1/logs", hyper::Method::POST, body, logs.len(), "logs").await;
+    Some(export_request.encode_to_vec())
 }
 
-async fn flush_otlp_logs() {
-    for chunk in chunk_by_size(take_logs(), |l| l.body.len()) {
-        let log_count = chunk.len();
-        if let Some(body) = build_logs_request(chunk) {
-            let _ = send_request(
-                "/v1/logs",
-                hyper::Method::POST,
-                body,
-                log_count,
-                "otlp logs",
-            )
-            .await;
-        }
+async fn send_otlp_logs(logs: Vec<StoredLog>) {
+    for chunk in chunk_by_size(logs, |l| l.body.len()) {
+        send_request("/v1/logs", chunk.len(), "otlp logs", || {
+            build_logs_request(chunk)
+        })
+        .await;
     }
 }
 
-async fn flush_metrics() {
-    for chunk in chunk_by_size(take_metrics(), |m| m.body.len()) {
-        let metric_count = chunk.len();
-        if let Some(body) = build_metrics_request(chunk) {
-            let _ = send_request(
-                "/v1/metrics",
-                hyper::Method::POST,
-                body,
-                metric_count,
-                "otlp metrics",
-            )
-            .await;
-        }
+async fn send_metrics(metrics: Vec<StoredMetric>) {
+    for chunk in chunk_by_size(metrics, |m| m.body.len()) {
+        send_request("/v1/metrics", chunk.len(), "otlp metrics", || {
+            build_metrics_request(chunk)
+        })
+        .await;
     }
 }
 
 fn build_metrics_request(metrics: Vec<StoredMetric>) -> Option<Vec<u8>> {
-    let combined_resource_metrics = combine_items(
+    let mut combined_resource_metrics = combine_items(
         &metrics,
         |m| &m.body,
         |b| ExportMetricsServiceRequest::decode(b).map(|d| d.resource_metrics),
@@ -215,6 +270,11 @@ fn build_metrics_request(metrics: Vec<StoredMetric>) -> Option<Vec<u8>> {
         return None;
     }
 
+    let attributes = get_resources_attributes();
+    for rm in combined_resource_metrics.iter_mut() {
+        merge_resource_attributes(&mut rm.resource, &attributes);
+    }
+
     let combined_export = ExportMetricsServiceRequest {
         resource_metrics: combined_resource_metrics,
     };
@@ -223,7 +283,7 @@ fn build_metrics_request(metrics: Vec<StoredMetric>) -> Option<Vec<u8>> {
 }
 
 fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
-    let combined_resource_logs = combine_items(
+    let mut combined_resource_logs = combine_items(
         &logs,
         |l| &l.body,
         |b| ExportLogsServiceRequest::decode(b).map(|d| d.resource_logs),
@@ -232,6 +292,11 @@ fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
 
     if combined_resource_logs.is_empty() {
         return None;
+    }
+
+    let attributes = get_resources_attributes();
+    for rl in combined_resource_logs.iter_mut() {
+        merge_resource_attributes(&mut rl.resource, &attributes);
     }
 
     let combined_export = ExportLogsServiceRequest {
@@ -243,17 +308,10 @@ fn build_logs_request(logs: Vec<StoredLog>) -> Option<Vec<u8>> {
 
 async fn send_traces(traces: Vec<StoredTrace>) {
     for chunk in chunk_by_size(traces, |t| t.body.len()) {
-        let trace_count = chunk.len();
-        if let Some(body) = _build_traces_request(chunk) {
-            let _ = send_request(
-                "/v1/traces",
-                hyper::Method::POST,
-                body,
-                trace_count,
-                "buffered traces",
-            )
-            .await;
-        }
+        send_request("/v1/traces", chunk.len(), "buffered traces", || {
+            _build_traces_request(chunk)
+        })
+        .await;
     }
 }
 
@@ -269,7 +327,11 @@ fn _build_traces_request(traces: Vec<StoredTrace>) -> Option<Vec<u8>> {
         return None;
     }
 
-    add_env_vars(&mut combined_resource_spans);
+    let mut attributes = get_resources_attributes();
+    merge_missing_attributes(&mut attributes, &crate::state::global::get_env_var_attrs());
+    for rs in combined_resource_spans.iter_mut() {
+        merge_resource_attributes(&mut rs.resource, &attributes);
+    }
     crate::otlp::masking::mask_span_attributes(&mut combined_resource_spans);
 
     let combined_export = ExportTraceServiceRequest {
@@ -347,14 +409,17 @@ fn _build_otlp_request(
 
 async fn send_request(
     path: &str,
-    method: hyper::Method,
-    body: Vec<u8>,
     item_count: usize,
     item_type: &str,
-) -> Result<(), ()> {
+    build: impl FnOnce() -> Option<Vec<u8>>,
+) {
     if crate::config::get_dash0_token().is_none() {
-        return Ok(());
+        return;
     }
+    let encoding = ENCODE.lock().await;
+    let Some(body) = build() else {
+        return;
+    };
 
     // Compress once, before the retry loop: re-gzipping the identical payload on
     // every attempt would waste CPU during the post-invocation flush window.
@@ -372,7 +437,7 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         }
     } else {
@@ -380,11 +445,12 @@ async fn send_request(
     };
     // Attempts share immutable bytes rather than cloning the payload per retry.
     let body = Bytes::from(body);
+    drop(encoding);
 
     let max_attempts = request_retries() + 1;
 
     for attempt in 1..=max_attempts {
-        let req = match _build_otlp_request(path, method.clone(), body.clone(), gzip_encoded) {
+        let req = match _build_otlp_request(path, hyper::Method::POST, body.clone(), gzip_encoded) {
             Ok(req) => req,
             Err(err) => {
                 tracing::error!(
@@ -393,7 +459,7 @@ async fn send_request(
                     item_type,
                     err
                 );
-                return Err(());
+                return;
             }
         };
 
@@ -417,7 +483,7 @@ async fn send_request(
                         start.elapsed().as_millis(),
                         resp.status()
                     );
-                    return Ok(());
+                    return;
                 } else {
                     tracing::error!(
                         "[{}] Error sending {} Non-2xx sending {} in {} ms: status={} (attempt {}/{})",
@@ -454,8 +520,6 @@ async fn send_request(
             }
         }
     }
-
-    Err(())
 }
 
 fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -467,14 +531,26 @@ fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn add_env_vars(resource_spans: &mut [opentelemetry_proto::tonic::trace::v1::ResourceSpans]) {
-    let env_attrs = crate::state::global::get_env_var_attrs();
-    if env_attrs.is_empty() {
-        return;
-    }
-    for rs in resource_spans.iter_mut() {
-        let resource = rs.resource.get_or_insert_with(Default::default);
-        resource.attributes.extend(env_attrs.clone());
+/// Adds the Lambda resource attributes to a resource received from user code.
+/// Keys the SDK already set are kept, so the SDK's own values win. Without this,
+/// SDK telemetry and the extension's own telemetry for the same function can
+/// land on different resources.
+fn merge_resource_attributes(resource: &mut Option<Resource>, attributes: &[KeyValue]) {
+    let resource = resource.get_or_insert_with(Default::default);
+    merge_missing_attributes(&mut resource.attributes, attributes);
+}
+
+fn merge_missing_attributes(target: &mut Vec<KeyValue>, attributes: &[KeyValue]) {
+    // Both sources have unique keys. Only compare against the original target,
+    // otherwise each environment variable scans all the ones just appended.
+    let original_len = target.len();
+    for kv in attributes {
+        if !target[..original_len]
+            .iter()
+            .any(|existing| existing.key == kv.key)
+        {
+            target.push(kv.clone());
+        }
     }
 }
 
@@ -968,5 +1044,252 @@ mod tests {
 
         // Verify we got a result
         assert!(result.is_some());
+    }
+
+    fn string_kv(key: &str, value: &str) -> KeyValue {
+        use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue};
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(value.to_string())),
+            }),
+        }
+    }
+
+    fn attribute_values(resource: &Option<Resource>, key: &str) -> Vec<String> {
+        use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue};
+        resource
+            .as_ref()
+            .map(|r| r.attributes.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|kv| kv.key == key)
+            .filter_map(|kv| match &kv.value {
+                Some(AnyValue {
+                    value: Some(Value::StringValue(s)),
+                }) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // A resource as an SDK sends it: OTEL_RESOURCE_ATTRIBUTES applied, but none of
+    // the attributes only the extension knows, like the function ARN.
+    fn sdk_resource() -> Option<Resource> {
+        Some(Resource {
+            attributes: vec![
+                string_kv("service.name", "sdk-service"),
+                string_kv("cloud.platform", "set-by-sdk"),
+            ],
+            ..Default::default()
+        })
+    }
+
+    // Puts the process-wide state that get_resources_attributes and
+    // get_env_var_attrs read into a known shape. Callers must be #[serial].
+    fn set_up_lambda_state() {
+        crate::state::global::reset_for_tests();
+        crate::otlp::resources::reset_env_vars_file_cache_for_test();
+        let _ = std::fs::remove_file("/tmp/dash0_env_vars");
+        std::env::remove_var("OTEL_SERVICE_NAME");
+        std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
+        std::env::set_var("AWS_REGION", "eu-west-1");
+        std::env::set_var("AWS_LAMBDA_FUNCTION_NAME", "my-fn");
+        crate::state::global::store_account_id("123456789012");
+
+        std::fs::write(
+            "/tmp/dash0_env_vars",
+            serde_json::json!({ "MY_SETTING": "on" }).to_string(),
+        )
+        .unwrap();
+        crate::state::global::init_env_var_attrs();
+        std::fs::remove_file("/tmp/dash0_env_vars").unwrap();
+    }
+
+    fn tear_down_lambda_state() {
+        crate::state::global::reset_for_tests();
+        crate::otlp::resources::reset_env_vars_file_cache_for_test();
+        std::env::remove_var("AWS_REGION");
+        std::env::remove_var("AWS_LAMBDA_FUNCTION_NAME");
+    }
+
+    const FUNCTION_ARN: &str = "arn:aws:lambda:eu-west-1:123456789012:function:my-fn";
+    const ENV_KEY: &str = "process.environment_variable.MY_SETTING";
+
+    fn assert_enriched(resource: &Option<Resource>) {
+        assert_eq!(
+            attribute_values(resource, "cloud.resource_id"),
+            vec![FUNCTION_ARN]
+        );
+        assert_eq!(
+            attribute_values(resource, "cloud.account.id"),
+            vec!["123456789012"]
+        );
+        // The SDK's own values win, and no key appears twice.
+        assert_eq!(
+            attribute_values(resource, "service.name"),
+            vec!["sdk-service"]
+        );
+        assert_eq!(
+            attribute_values(resource, "cloud.platform"),
+            vec!["set-by-sdk"]
+        );
+    }
+
+    #[test]
+    fn test_merge_resource_attributes_keeps_existing_keys() {
+        let mut resource = sdk_resource();
+        let attributes = vec![
+            string_kv("service.name", "from-extension"),
+            string_kv("cloud.resource_id", "arn"),
+        ];
+
+        merge_resource_attributes(&mut resource, &attributes);
+
+        assert_eq!(
+            attribute_values(&resource, "service.name"),
+            vec!["sdk-service"]
+        );
+        assert_eq!(
+            attribute_values(&resource, "cloud.resource_id"),
+            vec!["arn"]
+        );
+        assert_eq!(resource.unwrap().attributes.len(), 3);
+    }
+
+    #[test]
+    fn test_merge_resource_attributes_creates_missing_resource() {
+        let mut resource = None;
+
+        merge_resource_attributes(&mut resource, &[string_kv("cloud.platform", "aws_lambda")]);
+
+        assert_eq!(
+            attribute_values(&resource, "cloud.platform"),
+            vec!["aws_lambda"]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_build_metrics_request_adds_lambda_resource_attributes() {
+        use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
+        set_up_lambda_state();
+
+        let body = ExportMetricsServiceRequest {
+            resource_metrics: vec![
+                ResourceMetrics {
+                    resource: sdk_resource(),
+                    ..Default::default()
+                },
+                // Some exporters omit the resource entirely.
+                ResourceMetrics::default(),
+            ],
+        }
+        .encode_to_vec();
+        let metric = StoredMetric {
+            method: Method::POST,
+            path_and_query: "/v1/metrics".to_string(),
+            headers: header::HeaderMap::new(),
+            body,
+        };
+
+        let encoded = build_metrics_request(vec![metric]).expect("request should build");
+        tear_down_lambda_state();
+
+        let decoded = ExportMetricsServiceRequest::decode(encoded.as_slice()).unwrap();
+        assert_enriched(&decoded.resource_metrics[0].resource);
+        for metrics in &decoded.resource_metrics {
+            assert!(attribute_values(&metrics.resource, ENV_KEY).is_empty());
+        }
+        let bare = &decoded.resource_metrics[1].resource;
+        assert_eq!(attribute_values(bare, "cloud.platform"), vec!["aws_lambda"]);
+        assert_eq!(
+            attribute_values(bare, "cloud.resource_id"),
+            vec![FUNCTION_ARN]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_build_logs_request_adds_lambda_resource_attributes() {
+        set_up_lambda_state();
+
+        let body = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: sdk_resource(),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let log = StoredLog {
+            method: Method::POST,
+            path_and_query: "/v1/logs".to_string(),
+            headers: header::HeaderMap::new(),
+            body,
+        };
+
+        let encoded = build_logs_request(vec![log]).expect("request should build");
+        tear_down_lambda_state();
+
+        let decoded = ExportLogsServiceRequest::decode(encoded.as_slice()).unwrap();
+        assert_enriched(&decoded.resource_logs[0].resource);
+        assert!(attribute_values(&decoded.resource_logs[0].resource, ENV_KEY).is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_telemetry_logs_keep_lambda_identity_without_environment_variables() {
+        set_up_lambda_state();
+        let log = TelemetryLog {
+            time: "2023-10-26T12:00:00.000Z".to_string(),
+            r#type: "function".to_string(),
+            record: serde_json::json!("Hello World"),
+            invocation_id: None,
+            trace_id: None,
+            span_id: None,
+            custom_attributes: vec![],
+        };
+        let encoded = build_telemetry_request(vec![log]).expect("request should build");
+        tear_down_lambda_state();
+
+        let decoded = ExportLogsServiceRequest::decode(encoded.as_slice()).unwrap();
+        let resource = &decoded.resource_logs[0].resource;
+        assert_eq!(
+            attribute_values(resource, "cloud.resource_id"),
+            vec![FUNCTION_ARN]
+        );
+        assert!(attribute_values(resource, ENV_KEY).is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_build_traces_request_adds_lambda_resource_attributes() {
+        set_up_lambda_state();
+
+        let body = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: sdk_resource(),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let trace = StoredTrace {
+            method: Method::POST,
+            path_and_query: "/v1/traces".to_string(),
+            headers: header::HeaderMap::new(),
+            body,
+            invocation_ids: vec!["inv-1".to_string()],
+            contains_handler_span: false,
+        };
+
+        let encoded = _build_traces_request(vec![trace]).expect("request should build");
+        tear_down_lambda_state();
+
+        let decoded = ExportTraceServiceRequest::decode(encoded.as_slice()).unwrap();
+        assert_enriched(&decoded.resource_spans[0].resource);
+        assert_eq!(
+            attribute_values(&decoded.resource_spans[0].resource, ENV_KEY),
+            vec!["on"]
+        );
     }
 }
