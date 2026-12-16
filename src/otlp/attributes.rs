@@ -13,6 +13,14 @@ pub const FAAS_INVOCATION_ID: &str = "faas.invocation_id";
 pub const FAAS_TRIGGER: &str = "faas.trigger";
 pub const FAAS_INIT_DURATION: &str = "faas.init_duration";
 
+// Messaging attributes
+pub const MESSAGING_SYSTEM: &str = "messaging.system";
+pub const MESSAGING_OPERATION_TYPE: &str = "messaging.operation.type";
+pub const MESSAGING_OPERATION_NAME: &str = "messaging.operation.name";
+pub const MESSAGING_DESTINATION_NAME: &str = "messaging.destination.name";
+pub const MESSAGING_DESTINATION_PARTITION_ID: &str = "messaging.destination.partition.id";
+pub const MESSAGING_BATCH_MESSAGE_COUNT: &str = "messaging.batch.message_count";
+
 // Exception attributes
 pub const EXCEPTION_TYPE: &str = "exception.type";
 pub const EXCEPTION_MESSAGE: &str = "exception.message";

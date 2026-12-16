@@ -56,12 +56,14 @@ pub struct InvocationEntry {
     /// Whether any `/v1/traces` request arrived while this invocation ran.
     /// Without one, no SDK is running, whatever `AWS_LAMBDA_EXEC_WRAPPER` says.
     pub spans_received: bool,
-    /// HTTP semconv attributes extracted from an API Gateway v1/v2 or ALB
-    /// event before secret masking runs on the stored `event_payload`. Masking
-    /// (default rule `.*key.*`, case-insensitive) corrupts structural fields
-    /// like HTTP API v2's `routeKey`, so this must come from the raw bytes,
-    /// not from `event_payload`. Empty when the event isn't HTTP-triggered.
-    pub http_request_attributes: Vec<KeyValue>,
+    /// HTTP semconv attributes of an API Gateway v1/v2 or ALB event and
+    /// messaging attributes of a Kafka event, extracted before secret masking
+    /// runs on the stored `event_payload`. Masking (default rule `.*key.*`,
+    /// case-insensitive) corrupts structural fields like HTTP API v2's
+    /// `routeKey` and Kafka `records` entries whose topic matches a rule, so
+    /// this must come from the raw bytes, not from `event_payload`. Empty for
+    /// other triggers.
+    pub raw_event_attributes: Vec<KeyValue>,
     /// Span name derived from the same pre-masking extraction, set only when
     /// DASH0_ENABLE_API_GATEWAY_SPAN_NAME is enabled.
     pub http_span_name: Option<String>,
@@ -100,7 +102,7 @@ impl Default for InvocationEntry {
             xray_segment_ids: None,
             handler_seen: false,
             spans_received: false,
-            http_request_attributes: Vec::new(),
+            raw_event_attributes: Vec::new(),
             http_span_name: None,
             finished: false,
             finalized: false,
@@ -219,13 +221,13 @@ pub fn get_event_payload(invocation_id: &str) -> Option<String> {
         .and_then(|e| e.event_payload.clone())
 }
 
-/// Lightweight getter: returns the pre-masking HTTP request attributes and
-/// span name, avoiding a full entry clone.
-pub fn get_http_request_data(invocation_id: &str) -> (Vec<KeyValue>, Option<String>) {
+/// Lightweight getter: returns the pre-masking event attributes and HTTP span
+/// name, avoiding a full entry clone.
+pub fn get_raw_event_data(invocation_id: &str) -> (Vec<KeyValue>, Option<String>) {
     INVOCATION_STORE
         .lock()
         .get(invocation_id)
-        .map(|e| (e.http_request_attributes.clone(), e.http_span_name.clone()))
+        .map(|e| (e.raw_event_attributes.clone(), e.http_span_name.clone()))
         .unwrap_or_default()
 }
 
