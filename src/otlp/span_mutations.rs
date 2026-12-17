@@ -1,3 +1,4 @@
+use crate::otlp::span_link_extractor::SpanLinks;
 use crate::state::invocation_data::StoredTrace;
 use crate::state::invocation_entry;
 use crate::util::parsers::{
@@ -9,7 +10,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::span::{Event, Link, SpanKind};
+use opentelemetry_proto::tonic::trace::v1::span::{Event, SpanKind};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use prost::Message;
@@ -90,12 +91,8 @@ pub fn build_synthetic_trace(
 
     let mut attributes = crate::otlp::span_creation::get_span_attributes(invocation_id);
 
-    let mut sqs_links = Vec::new();
     let mut span_name = "handler".to_string();
     if let Some(event_payload) = invocation_entry::get_event_payload(invocation_id) {
-        // Extract span links before consuming event_payload
-        sqs_links = extract_span_links(&event_payload);
-
         attributes.extend(extract_span_attributes_from_event(&event_payload));
     } else {
         tracing::warn!(
@@ -105,7 +102,7 @@ pub fn build_synthetic_trace(
         );
     }
 
-    let (raw_event_attributes, http_span_name) =
+    let (raw_event_attributes, http_span_name, links) =
         invocation_entry::get_raw_event_data(invocation_id);
     attributes.extend(raw_event_attributes);
     if let Some(name) = http_span_name {
@@ -142,7 +139,8 @@ pub fn build_synthetic_trace(
         end_time_unix_nano: end_nanos,
         attributes,
         events,
-        links: sqs_links,
+        links: links.links,
+        dropped_links_count: links.dropped_count,
         status: Some(status),
         ..Default::default()
     };
@@ -306,10 +304,6 @@ fn is_lambda_instrumentation_scope(scope_name: &str) -> bool {
         || scope_name == "OpenTelemetry.Instrumentation.AWSLambda"
         || scope_name
             == "go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-lambda-go/otellambda"
-}
-
-fn extract_span_links(event_payload: &str) -> Vec<Link> {
-    crate::otlp::span_link_extractor::extract_span_links(event_payload)
 }
 
 fn add_function_resource_attributes(resource_span: &mut ResourceSpans) {
@@ -691,10 +685,12 @@ fn extract_http_response_attributes(return_value: &str) -> Vec<KeyValue> {
 /// `runtime_proxy.rs::validate_and_mangle_next_event`, before masking, and
 /// the result is stored on `InvocationEntry` for later use by
 /// `add_event_payload_to_span` / `build_synthetic_trace`.
-pub(crate) fn extract_raw_event_data(raw_event_bytes: &[u8]) -> (Vec<KeyValue>, Option<String>) {
+pub(crate) fn extract_raw_event_data(
+    raw_event_bytes: &[u8],
+) -> (Vec<KeyValue>, Option<String>, SpanLinks) {
     let json_val: serde_json::Value = match serde_json::from_slice(raw_event_bytes) {
         Ok(v) => v,
-        Err(_) => return (Vec::new(), None),
+        Err(_) => return (Vec::new(), None, SpanLinks::default()),
     };
 
     let mut attributes = extract_http_attributes(&json_val);
@@ -708,22 +704,13 @@ pub(crate) fn extract_raw_event_data(raw_event_bytes: &[u8]) -> (Vec<KeyValue>, 
         None
     };
 
-    (attributes, span_name)
+    let links = crate::otlp::span_link_extractor::extract_span_links(&json_val);
+
+    (attributes, span_name, links)
 }
 
 fn add_event_payload_to_span(span: &mut Span, invocation_id: &str) {
     if let Some(event_payload) = invocation_entry::get_event_payload(invocation_id) {
-        let sqs_links = extract_span_links(&event_payload);
-        if !sqs_links.is_empty() {
-            tracing::trace!(
-                "[{}] Adding {} SQS span links to lambda span for invocation_id={}",
-                crate::log_prefix(),
-                sqs_links.len(),
-                invocation_id
-            );
-            span.links.extend(sqs_links);
-        }
-
         span.attributes
             .extend(extract_span_attributes_from_event(&event_payload));
     } else {
@@ -734,9 +721,11 @@ fn add_event_payload_to_span(span: &mut Span, invocation_id: &str) {
         );
     }
 
-    let (raw_event_attributes, http_span_name) =
+    let (raw_event_attributes, http_span_name, links) =
         invocation_entry::get_raw_event_data(invocation_id);
     span.attributes.extend(raw_event_attributes);
+    span.links.extend(links.links);
+    span.dropped_links_count += links.dropped_count;
     if let Some(name) = http_span_name {
         span.name = name;
     }
@@ -1280,7 +1269,7 @@ mod tests {
 
     #[test]
     fn extracting_from_the_raw_event_yields_the_real_unmasked_route() {
-        let (attrs, _span_name) =
+        let (attrs, _span_name, _links) =
             super::extract_raw_event_data(v2_event_with_masking_prone_route_key().as_bytes());
 
         let route = attrs
@@ -1316,7 +1305,7 @@ mod tests {
             "isBase64Encoded": false
         }"#;
 
-        let (attrs, _span_name) = super::extract_raw_event_data(event.as_bytes());
+        let (attrs, _span_name, _links) = super::extract_raw_event_data(event.as_bytes());
 
         let string_attr = |key: &str| {
             attrs
@@ -1347,7 +1336,7 @@ mod tests {
     /// non-HTTP trigger that happens to return a `statusCode` stays untouched.
     #[test]
     fn non_http_events_yield_no_http_attributes() {
-        let (attrs, span_name) =
+        let (attrs, span_name, _links) =
             super::extract_raw_event_data(br#"{"Records": [{"eventSource": "aws:sqs"}]}"#);
         assert!(attrs
             .iter()

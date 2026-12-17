@@ -464,7 +464,7 @@ async fn validate_and_mangle_next_event(
     // corrupts structural fields like HTTP API v2's `routeKey` (case-
     // insensitive match on the default `.*key.*` rule), which would
     // otherwise leak the mask placeholder into http.route.
-    let (raw_event_attributes, http_span_name) =
+    let (raw_event_attributes, http_span_name, raw_event_links) =
         crate::otlp::span_mutations::extract_raw_event_data(&body_bytes);
 
     let payload = process_payload(&String::from_utf8_lossy(&body_bytes));
@@ -481,6 +481,7 @@ async fn validate_and_mangle_next_event(
         entry.event_payload = Some(payload);
         entry.raw_event_attributes = raw_event_attributes;
         entry.http_span_name = http_span_name;
+        entry.raw_event_links = raw_event_links;
         if let Some(log) = event_log {
             entry.push_log(log);
         }
@@ -1030,7 +1031,8 @@ mod tests {
         let invocation_id = "test-kafka-masked-topic-req-id";
         let record = serde_json::json!({
             "topic": "api-keys", "partition": 0, "offset": 15, "timestamp": 1545084650987_i64,
-            "timestampType": "CREATE_TIME", "value": "SGVsbG8=", "headers": []
+            "timestampType": "CREATE_TIME", "value": "SGVsbG8=",
+            "headers": [{ "traceparent": "00-aaaabbbbccccddddeeeeffffaaaabbbb-1111222233334444-01".as_bytes() }]
         });
         let event_body = serde_json::json!({
             "eventSource": "SelfManagedKafka",
@@ -1082,6 +1084,23 @@ mod tests {
         assert_eq!(
             find_string_attr(&entry.handler_attributes, "faas.trigger"),
             Some("SelfManagedKafka".to_string())
+        );
+
+        let stored_trace = entry
+            .traces
+            .first()
+            .expect("a trace should have been stored");
+        let decoded = ExportTraceServiceRequest::decode(stored_trace.body.as_slice())
+            .expect("stored trace should decode as OTLP");
+        let links = &decoded.resource_spans[0].scope_spans[0].spans[0].links;
+        assert_eq!(
+            links.len(),
+            3,
+            "each record of the masked topic must still be linked"
+        );
+        assert_eq!(
+            hex::encode(&links[0].trace_id),
+            "aaaabbbbccccddddeeeeffffaaaabbbb"
         );
 
         invocation_entry::remove(invocation_id);

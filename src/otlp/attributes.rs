@@ -20,6 +20,7 @@ pub const MESSAGING_OPERATION_NAME: &str = "messaging.operation.name";
 pub const MESSAGING_DESTINATION_NAME: &str = "messaging.destination.name";
 pub const MESSAGING_DESTINATION_PARTITION_ID: &str = "messaging.destination.partition.id";
 pub const MESSAGING_BATCH_MESSAGE_COUNT: &str = "messaging.batch.message_count";
+pub const KAFKA_OFFSET: &str = "kafka.offset";
 
 // Exception attributes
 pub const EXCEPTION_TYPE: &str = "exception.type";
