@@ -1,81 +1,127 @@
+use crate::otlp::attributes::{
+    KAFKA_OFFSET, MESSAGING_DESTINATION_PARTITION_ID, MESSAGING_MESSAGE_ID,
+};
+use crate::otlp::http_attributes::{int_kv, string_kv};
 use base64::Engine;
 use opentelemetry_proto::tonic::trace::v1::span::Link;
+use serde_json::Value;
 
-/// Extracts span links from SQS, SNS, and Kinesis event payloads.
-/// For SQS: looks for Records[].messageAttributes["x-amzn-trace-id"].stringValue first,
-///   then falls back to Records[].messageAttributes.traceparent.stringValue,
-///   then tries SNS message embedded in SQS body
-/// For SNS: looks for Records[].Sns.MessageAttributes.traceparent.Value
-/// For Kinesis: base64-decodes Records[].kinesis.data, then looks for X-Amzn-Trace-Id first,
-///   then falls back to traceparent
-pub fn extract_span_links(event_payload: &str) -> Vec<Link> {
+const DEFAULT_SPAN_LINK_COUNT_LIMIT: usize = 128;
+
+/// A propagator from `OTEL_PROPAGATORS` whose header carries a span context.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Propagator {
+    TraceContext,
+    XRay,
+}
+
+impl Propagator {
+    fn header(self) -> &'static str {
+        match self {
+            Propagator::TraceContext => "traceparent",
+            Propagator::XRay => "x-amzn-trace-id",
+        }
+    }
+
+    fn parse(self, value: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Propagator::TraceContext => parse_traceparent(value),
+            Propagator::XRay => {
+                parse_amzn_trace_id(value).map(|(trace_id, span_id, _)| (trace_id, span_id))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpanLinks {
+    pub links: Vec<Link>,
+    pub dropped_count: u32,
+}
+
+/// Builds one link per message of an SQS, SNS, SNS→SQS, Kinesis or Kafka
+/// event, pointing to the span context its producer propagated. Reads the
+/// propagators from `OTEL_PROPAGATORS` and the limit from
+/// `OTEL_SPAN_LINK_COUNT_LIMIT`. Must be called on the raw, unmasked event:
+/// masking and truncation of the stored payload drop Kafka headers and records.
+pub fn extract_span_links(event: &Value) -> SpanLinks {
     if crate::config::user::is_xray_traces_enabled() {
-        return Vec::new();
+        return SpanLinks::default();
     }
+    let propagators = parse_propagators(
+        std::env::var("OTEL_PROPAGATORS").ok().as_deref(),
+        crate::config::user::is_web_adapter(),
+    );
+    let limit =
+        parse_span_link_count_limit(std::env::var("OTEL_SPAN_LINK_COUNT_LIMIT").ok().as_deref());
+    extract_links_with(event, &propagators, limit)
+}
 
-    let json_val: serde_json::Value = match serde_json::from_str(event_payload) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+fn parse_propagators(configured: Option<&str>, web_adapter: bool) -> Vec<Propagator> {
+    // The runtime gets its default from opt/shared.sh in another process, so
+    // the extension sees OTEL_PROPAGATORS only when the user sets it.
+    let names = match configured.map(str::trim) {
+        Some(names) if !names.is_empty() => names,
+        _ if web_adapter => "tracecontext,baggage",
+        _ => "tracecontext,baggage,xray-lambda",
     };
+    names
+        .split(',')
+        .filter_map(|name| match name.trim() {
+            "tracecontext" => Some(Propagator::TraceContext),
+            "xray" | "xray-lambda" => Some(Propagator::XRay),
+            _ => None,
+        })
+        .collect()
+}
 
-    let records = match json_val.get("Records").and_then(|v| v.as_array()) {
-        Some(r) => r,
-        None => return Vec::new(),
+fn parse_span_link_count_limit(configured: Option<&str>) -> usize {
+    configured
+        .and_then(|limit| limit.trim().parse().ok())
+        .unwrap_or(DEFAULT_SPAN_LINK_COUNT_LIMIT)
+}
+
+fn extract_links_with(event: &Value, propagators: &[Propagator], limit: usize) -> SpanLinks {
+    let mut result = SpanLinks::default();
+    if propagators.is_empty() {
+        return result;
+    }
+    let mut push = |link: Option<Link>| match link {
+        Some(link) if result.links.len() < limit => result.links.push(link),
+        Some(_) => result.dropped_count += 1,
+        None => {}
     };
-
-    let mut links = Vec::new();
-    for record in records {
-        if let Some(link) = extract_link_from_record(record) {
-            links.push(link);
+    if let Some(records) = event.get("Records").and_then(Value::as_array) {
+        for record in records {
+            push(record_link(record, propagators));
+        }
+    } else if matches!(
+        event.get("eventSource").and_then(Value::as_str),
+        Some("aws:kafka" | "SelfManagedKafka")
+    ) {
+        let records = event
+            .get("records")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|partitions| partitions.values())
+            .filter_map(Value::as_array)
+            .flatten();
+        for record in records {
+            push(kafka_link(record, propagators));
         }
     }
-    links
+    result
 }
 
-fn extract_link_from_record(record: &serde_json::Value) -> Option<Link> {
-    // Check for SQS event (lowercase eventSource)
-    if record.get("eventSource").and_then(|v| v.as_str()) == Some("aws:sqs") {
-        return extract_sqs_link(record);
-    }
-
-    // Check for SNS event (PascalCase EventSource)
-    if record.get("EventSource").and_then(|v| v.as_str()) == Some("aws:sns") {
-        return extract_sns_link(record);
-    }
-
-    // Check for Kinesis event
-    if record.get("eventSource").and_then(|v| v.as_str()) == Some("aws:kinesis") {
-        return extract_kinesis_link(record);
-    }
-
-    None
-}
-
-fn extract_sqs_link(record: &serde_json::Value) -> Option<Link> {
-    let message_attrs = record.get("messageAttributes")?;
-
-    // First try: x-amzn-trace-id in direct SQS messageAttributes
-    if let Some(link) = extract_link_from_amzn_trace_id(message_attrs) {
-        return Some(link);
-    }
-
-    // Second try: traceparent in direct SQS messageAttributes
-    if let Some(link) = extract_link_from_traceparent_sqs(message_attrs) {
-        return Some(link);
-    }
-
-    // Third try: SNS message embedded in SQS body (SNS → SQS → Lambda pattern)
-    extract_link_from_sqs_body(record)
-}
-
-fn extract_link_from_amzn_trace_id(message_attrs: &serde_json::Value) -> Option<Link> {
-    let amzn_trace_str = message_attrs
-        .get("x-amzn-trace-id")
-        .or_else(|| message_attrs.get("X-Amzn-Trace-Id"))
-        .and_then(|tp| tp.get("stringValue"))
-        .and_then(|sv| sv.as_str())?;
-
-    let (trace_id, span_id, _sampled) = parse_amzn_trace_id(amzn_trace_str)?;
+/// Like a composite propagator, the last propagator with a valid context wins.
+fn context_link(
+    propagators: &[Propagator],
+    header: impl Fn(&str) -> Option<String>,
+) -> Option<Link> {
+    let (trace_id, span_id) = propagators
+        .iter()
+        .filter_map(|propagator| propagator.parse(&header(propagator.header())?))
+        .next_back()?;
     Some(Link {
         trace_id,
         span_id,
@@ -83,122 +129,110 @@ fn extract_link_from_amzn_trace_id(message_attrs: &serde_json::Value) -> Option<
     })
 }
 
-fn extract_link_from_traceparent_sqs(message_attrs: &serde_json::Value) -> Option<Link> {
-    let traceparent = message_attrs
-        .get("traceparent")
-        .and_then(|tp| tp.get("stringValue"))
-        .and_then(|sv| sv.as_str())?;
-
-    let (trace_id, span_id) = parse_traceparent(traceparent)?;
-    Some(Link {
-        trace_id,
-        span_id,
-        ..Default::default()
-    })
+fn field<'a>(object: &'a Value, name: &str) -> Option<&'a Value> {
+    object
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
 }
 
-fn extract_link_from_sqs_body(record: &serde_json::Value) -> Option<Link> {
-    let body_str = record.get("body").and_then(|b| b.as_str())?;
-    let body_json: serde_json::Value = serde_json::from_str(body_str).ok()?;
-    let sns_attrs = body_json.get("MessageAttributes")?;
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
 
-    // Try x-amzn-trace-id / X-Amzn-Trace-Id first, then traceparent
-    if let Some(amzn_val) = sns_attrs
-        .get("x-amzn-trace-id")
-        .or_else(|| sns_attrs.get("X-Amzn-Trace-Id"))
-        .and_then(|tp| tp.get("Value"))
-        .and_then(|v| v.as_str())
-    {
-        if let Some((trace_id, span_id, _sampled)) = parse_amzn_trace_id(amzn_val) {
-            return Some(Link {
-                trace_id,
-                span_id,
-                ..Default::default()
-            });
-        }
+fn record_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
+    let event_source = record.get("eventSource").and_then(Value::as_str);
+    if event_source == Some("aws:sqs") {
+        sqs_link(record, propagators)
+    } else if record.get("EventSource").and_then(Value::as_str) == Some("aws:sns") {
+        let attributes = record.get("Sns")?.get("MessageAttributes")?;
+        sns_attributes_link(attributes, propagators)
+    } else if event_source == Some("aws:kinesis") {
+        kinesis_link(record, propagators)
+    } else {
+        None
     }
-
-    let traceparent = sns_attrs
-        .get("traceparent")
-        .and_then(|tp| tp.get("Value"))
-        .and_then(|v| v.as_str())?;
-
-    let (trace_id, span_id) = parse_traceparent(traceparent)?;
-    Some(Link {
-        trace_id,
-        span_id,
-        ..Default::default()
-    })
 }
 
-fn extract_sns_link(record: &serde_json::Value) -> Option<Link> {
-    let sns_attrs = record
-        .get("Sns")
-        .and_then(|sns| sns.get("MessageAttributes"))?;
-
-    // Try x-amzn-trace-id / X-Amzn-Trace-Id first, then traceparent
-    if let Some(amzn_val) = sns_attrs
-        .get("x-amzn-trace-id")
-        .or_else(|| sns_attrs.get("X-Amzn-Trace-Id"))
-        .and_then(|tp| tp.get("Value"))
-        .and_then(|v| v.as_str())
-    {
-        if let Some((trace_id, span_id, _sampled)) = parse_amzn_trace_id(amzn_val) {
-            return Some(Link {
-                trace_id,
-                span_id,
-                ..Default::default()
-            });
-        }
+/// Falls back to the SNS message in the body for SNS → SQS subscriptions
+/// without raw message delivery, then, like the Java AWS SDK instrumentation,
+/// to the `AWSTraceHeader` system attribute. It survives producers whose
+/// message attributes were too full for a `traceparent`.
+fn sqs_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
+    let mut link = record
+        .get("messageAttributes")
+        .and_then(|attributes| {
+            context_link(propagators, |name| {
+                text(field(attributes, name)?.get("stringValue")?)
+            })
+        })
+        .or_else(|| {
+            let body: Value = serde_json::from_str(record.get("body")?.as_str()?).ok()?;
+            sns_attributes_link(body.get("MessageAttributes")?, propagators)
+        })
+        .or_else(|| {
+            if !propagators.contains(&Propagator::XRay) {
+                return None;
+            }
+            let header = record.get("attributes")?.get("AWSTraceHeader")?.as_str()?;
+            context_link(&[Propagator::XRay], |_| Some(header.to_owned()))
+        })?;
+    if let Some(id) = record.get("messageId").and_then(Value::as_str) {
+        link.attributes
+            .push(string_kv(MESSAGING_MESSAGE_ID, id.to_string()));
     }
+    Some(link)
+}
 
-    let traceparent = sns_attrs
-        .get("traceparent")
-        .and_then(|tp| tp.get("Value"))
-        .and_then(|v| v.as_str())?;
-
-    let (trace_id, span_id) = parse_traceparent(traceparent)?;
-    Some(Link {
-        trace_id,
-        span_id,
-        ..Default::default()
+fn sns_attributes_link(attributes: &Value, propagators: &[Propagator]) -> Option<Link> {
+    context_link(propagators, |name| {
+        text(field(attributes, name)?.get("Value")?)
     })
 }
 
-fn extract_kinesis_link(record: &serde_json::Value) -> Option<Link> {
-    let data_b64 = record
-        .get("kinesis")
-        .and_then(|k| k.get("data"))
-        .and_then(|d| d.as_str())?;
-
-    let decoded_bytes = base64::engine::general_purpose::STANDARD
-        .decode(data_b64)
+fn kinesis_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
+    let data = record.get("kinesis")?.get("data")?.as_str()?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data)
         .ok()?;
-    let decoded_str = std::str::from_utf8(&decoded_bytes).ok()?;
-    let data_json: serde_json::Value = serde_json::from_str(decoded_str).ok()?;
+    let data: Value = serde_json::from_slice(&decoded).ok()?;
+    context_link(propagators, |name| text(field(&data, name)?))
+}
 
-    // Try X-Amzn-Trace-Id (or x-amzn-trace-id) first, then traceparent
-    if let Some(amzn_val) = data_json
-        .get("X-Amzn-Trace-Id")
-        .or_else(|| data_json.get("x-amzn-trace-id"))
-        .and_then(|v| v.as_str())
-    {
-        if let Some((trace_id, span_id, _sampled)) = parse_amzn_trace_id(amzn_val) {
-            return Some(Link {
-                trace_id,
-                span_id,
-                ..Default::default()
-            });
-        }
+/// The partition and offset differ per record, so semconv puts them on the link.
+fn kafka_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
+    let headers = record.get("headers")?.as_array()?;
+    let mut link = context_link(propagators, |name| kafka_header(headers, name))?;
+    if let Some(partition) = record.get("partition").and_then(Value::as_i64) {
+        link.attributes.push(string_kv(
+            MESSAGING_DESTINATION_PARTITION_ID,
+            partition.to_string(),
+        ));
     }
+    if let Some(offset) = record.get("offset").and_then(Value::as_i64) {
+        link.attributes.push(int_kv(KAFKA_OFFSET, offset));
+    }
+    Some(link)
+}
 
-    let traceparent = data_json.get("traceparent").and_then(|v| v.as_str())?;
-    let (trace_id, span_id) = parse_traceparent(traceparent)?;
-    Some(Link {
-        trace_id,
-        span_id,
-        ..Default::default()
-    })
+/// Lambda delivers Kafka headers as `[{"<name>": [<byte>, ...]}, ...]`. The
+/// last duplicate wins, as with Kafka's `Headers.lastHeader`.
+fn kafka_header(headers: &[Value], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .filter_map(|(_, bytes)| {
+            let bytes = bytes
+                .as_array()?
+                .iter()
+                .map(|byte| u8::try_from(byte.as_u64()?).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            String::from_utf8(bytes).ok()
+        })
+        .next_back()
 }
 
 /// Parses a W3C traceparent header and returns (trace_id, span_id) as byte vectors.
@@ -259,8 +293,278 @@ pub fn parse_amzn_trace_id(value: &str) -> Option<(Vec<u8>, Vec<u8>, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
     use serial_test::serial;
+
+    const DEFAULT_PROPAGATORS: [Propagator; 2] = [Propagator::TraceContext, Propagator::XRay];
+    const XRAY_TRACE_ID: &str = "698f814c7708a2b018bc2cc4726a6288";
+    const XRAY_HEADER: &str =
+        "Root=1-698f814c-7708a2b018bc2cc4726a6288;Parent=f21a582b8b8134b9;Sampled=1";
+    const W3C_TRACE_ID: &str = "aaaabbbbccccddddeeeeffffaaaabbbb";
+    const W3C_HEADER: &str = "00-aaaabbbbccccddddeeeeffffaaaabbbb-1111222233334444-01";
+
+    fn extract_span_links(payload: &str) -> Vec<Link> {
+        let event: Value = serde_json::from_str(payload).unwrap();
+        extract_links_with(&event, &DEFAULT_PROPAGATORS, DEFAULT_SPAN_LINK_COUNT_LIMIT).links
+    }
+
+    fn bytes(value: &str) -> Value {
+        serde_json::json!(value.as_bytes())
+    }
+
+    fn kafka_event(records: Value) -> Value {
+        serde_json::json!({ "eventSource": "aws:kafka", "records": records })
+    }
+
+    fn trace_ids(links: &[Link]) -> Vec<String> {
+        links
+            .iter()
+            .map(|link| hex::encode(&link.trace_id))
+            .collect()
+    }
+
+    // ── propagator configuration ────────────────────────────────────
+
+    #[test]
+    fn propagators_default_to_the_layer_default() {
+        let default = vec![Propagator::TraceContext, Propagator::XRay];
+        assert_eq!(parse_propagators(None, false), default);
+        assert_eq!(parse_propagators(Some(" "), false), default);
+        assert_eq!(
+            parse_propagators(None, true),
+            vec![Propagator::TraceContext]
+        );
+    }
+
+    #[test]
+    fn propagators_keep_the_configured_order_and_skip_others() {
+        assert_eq!(
+            parse_propagators(Some("xray, b3,tracecontext"), false),
+            vec![Propagator::XRay, Propagator::TraceContext]
+        );
+        assert_eq!(
+            parse_propagators(Some("tracecontext"), true),
+            vec![Propagator::TraceContext]
+        );
+        assert!(parse_propagators(Some("none"), false).is_empty());
+    }
+
+    #[test]
+    fn span_link_count_limit_falls_back_to_128() {
+        assert_eq!(parse_span_link_count_limit(None), 128);
+        assert_eq!(parse_span_link_count_limit(Some("abc")), 128);
+        assert_eq!(parse_span_link_count_limit(Some(" 5 ")), 5);
+        assert_eq!(parse_span_link_count_limit(Some("0")), 0);
+    }
+
+    // ── propagator order ────────────────────────────────────────────
+
+    fn sqs_event_with_both_headers(xray_header: &str) -> Value {
+        serde_json::json!({ "Records": [{
+            "eventSource": "aws:sqs",
+            "messageAttributes": {
+                "traceparent": { "stringValue": W3C_HEADER },
+                "X-Amzn-Trace-Id": { "stringValue": xray_header }
+            }
+        }]})
+    }
+
+    #[test]
+    fn last_configured_propagator_wins() {
+        let event = sqs_event_with_both_headers(XRAY_HEADER);
+        let links = |propagators: &[Propagator]| {
+            trace_ids(&extract_links_with(&event, propagators, 128).links)
+        };
+
+        assert_eq!(
+            links(&[Propagator::TraceContext, Propagator::XRay]),
+            [XRAY_TRACE_ID]
+        );
+        assert_eq!(
+            links(&[Propagator::XRay, Propagator::TraceContext]),
+            [W3C_TRACE_ID]
+        );
+        assert_eq!(links(&[Propagator::TraceContext]), [W3C_TRACE_ID]);
+        assert!(links(&[]).is_empty());
+    }
+
+    #[test]
+    fn invalid_context_of_the_last_propagator_falls_back_to_an_earlier_one() {
+        let event = sqs_event_with_both_headers("Root=garbage");
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 128);
+        assert_eq!(trace_ids(&result.links), [W3C_TRACE_ID]);
+    }
+
+    // ── link count limit ────────────────────────────────────────────
+
+    #[test]
+    fn links_beyond_the_limit_are_counted_as_dropped() {
+        let record = |header: &str| {
+            serde_json::json!({
+                "eventSource": "aws:sqs",
+                "messageAttributes": { "traceparent": { "stringValue": header } }
+            })
+        };
+        let event = serde_json::json!({ "Records": [
+            record(W3C_HEADER),
+            record("invalid"),
+            record("00-11112222333344445555666677778888-5555666677778888-01"),
+            record("00-99998888777766665555444433332222-5555666677778888-01"),
+        ]});
+
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 2);
+
+        assert_eq!(
+            trace_ids(&result.links),
+            [W3C_TRACE_ID, "11112222333344445555666677778888"]
+        );
+        assert_eq!(
+            result.dropped_count, 1,
+            "a record without a context is no dropped link"
+        );
+    }
+
+    // ── SQS AWSTraceHeader and message ID ───────────────────────────
+
+    #[test]
+    fn sqs_falls_back_to_aws_trace_header_after_message_attributes_and_body() {
+        let event = serde_json::json!({ "Records": [
+            { "eventSource": "aws:sqs", "messageId": "m1", "messageAttributes": {},
+              "body": "not json", "attributes": { "AWSTraceHeader": XRAY_HEADER } },
+            { "eventSource": "aws:sqs", "messageId": "m2",
+              "messageAttributes": { "traceparent": { "stringValue": W3C_HEADER } },
+              "attributes": { "AWSTraceHeader": XRAY_HEADER } }
+        ]});
+
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 128);
+
+        assert_eq!(trace_ids(&result.links), [XRAY_TRACE_ID, W3C_TRACE_ID]);
+        let ids: Vec<_> = result
+            .links
+            .iter()
+            .map(|link| {
+                (
+                    link.attributes[0].key.clone(),
+                    format!("{:?}", link.attributes[0].value),
+                )
+            })
+            .collect();
+        assert_eq!(ids[0].0, "messaging.message.id");
+        assert!(ids[0].1.contains("\"m1\"") && ids[1].1.contains("\"m2\""));
+    }
+
+    #[test]
+    fn sqs_ignores_aws_trace_header_without_an_xray_propagator() {
+        let event = serde_json::json!({ "Records": [{
+            "eventSource": "aws:sqs", "messageAttributes": {},
+            "attributes": { "AWSTraceHeader": XRAY_HEADER }
+        }]});
+        let result = extract_links_with(&event, &[Propagator::TraceContext], 128);
+        assert!(result.links.is_empty());
+    }
+
+    // ── Kafka ───────────────────────────────────────────────────────
+
+    #[test]
+    fn kafka_links_cover_every_partition_with_partition_and_offset() {
+        let event = kafka_event(serde_json::json!({
+            "orders-0": [
+                { "topic": "orders", "partition": 0, "offset": 15,
+                  "headers": [{ "traceparent": bytes(W3C_HEADER) }] },
+                { "topic": "orders", "partition": 0, "offset": 16, "headers": [] }
+            ],
+            "orders-1": [
+                { "topic": "orders", "partition": 1, "offset": 7,
+                  "headers": [{ "X-Amzn-Trace-Id": bytes(XRAY_HEADER) }] }
+            ]
+        }));
+
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 128);
+
+        assert_eq!(trace_ids(&result.links), [W3C_TRACE_ID, XRAY_TRACE_ID]);
+        let attributes: Vec<(String, String)> = result.links[1]
+            .attributes
+            .iter()
+            .map(|kv| {
+                (
+                    kv.key.clone(),
+                    format!("{:?}", kv.value.as_ref().unwrap().value),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attributes,
+            [
+                (
+                    "messaging.destination.partition.id".to_string(),
+                    "Some(StringValue(\"1\"))".to_string()
+                ),
+                ("kafka.offset".to_string(), "Some(IntValue(7))".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn kafka_headers_match_case_insensitively_and_the_last_duplicate_wins() {
+        let event = kafka_event(serde_json::json!({ "t-0": [{ "headers": [
+            { "TraceParent": bytes("00-11112222333344445555666677778888-5555666677778888-01") },
+            { "other": bytes("x") },
+            { "traceparent": bytes(W3C_HEADER) }
+        ]}]}));
+
+        let result = extract_links_with(&event, &[Propagator::TraceContext], 128);
+
+        assert_eq!(trace_ids(&result.links), [W3C_TRACE_ID]);
+    }
+
+    #[test]
+    fn kafka_follows_the_propagator_order() {
+        let event = kafka_event(serde_json::json!({ "t-0": [{ "headers": [
+            { "traceparent": bytes(W3C_HEADER) },
+            { "x-amzn-trace-id": bytes(XRAY_HEADER) }
+        ]}]}));
+
+        let links = |propagators: &[Propagator]| {
+            trace_ids(&extract_links_with(&event, propagators, 128).links)
+        };
+
+        assert_eq!(links(&DEFAULT_PROPAGATORS), [XRAY_TRACE_ID]);
+        assert_eq!(links(&[Propagator::TraceContext]), [W3C_TRACE_ID]);
+    }
+
+    #[test]
+    fn kafka_skips_headers_that_are_not_utf8_bytes() {
+        let event = kafka_event(serde_json::json!({ "t-0": [
+            { "headers": [{ "traceparent": [255, 254] }] },
+            { "headers": [{ "traceparent": [300] }] },
+            { "headers": [{ "traceparent": W3C_HEADER }] },
+            { "headers": "invalid" },
+            {}
+        ]}));
+
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 128);
+
+        assert!(result.links.is_empty());
+        assert_eq!(result.dropped_count, 0);
+    }
+
+    #[test]
+    fn kafka_links_need_a_kafka_event_source() {
+        let mut event = kafka_event(serde_json::json!({ "t-0": [
+            { "headers": [{ "traceparent": bytes(W3C_HEADER) }] }
+        ]}));
+        event["eventSource"] = serde_json::json!("SelfManagedKafka");
+        assert_eq!(
+            extract_links_with(&event, &DEFAULT_PROPAGATORS, 128)
+                .links
+                .len(),
+            1
+        );
+
+        event["eventSource"] = serde_json::json!("aws:other");
+        assert!(extract_links_with(&event, &DEFAULT_PROPAGATORS, 128)
+            .links
+            .is_empty());
+    }
 
     // ── parse_traceparent ───────────────────────────────────────────
 
@@ -948,33 +1252,8 @@ mod tests {
 
     #[test]
     #[serial]
-    fn extract_links_handles_non_json() {
-        let links = extract_span_links("not json");
-        assert!(links.is_empty());
-    }
-
-    #[test]
-    #[serial]
     fn extract_links_handles_no_records() {
         let links = extract_span_links(r#"{"foo": "bar"}"#);
         assert!(links.is_empty());
-    }
-
-    #[test]
-    #[serial]
-    fn extract_links_disabled_when_env_not_set() {
-        let payload = r#"{
-            "Records": [{
-                "eventSource": "aws:sqs",
-                "messageAttributes": {
-                    "traceparent": {
-                        "stringValue": "00-026d2b5d090c15f6423df90800000000-157c058e59db86fb-01"
-                    }
-                }
-            }]
-        }"#;
-
-        let links = extract_span_links(payload);
-        assert!(!links.is_empty());
     }
 }

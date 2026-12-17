@@ -6,6 +6,7 @@ use opentelemetry_proto::tonic::trace::v1::Status;
 use parking_lot::Mutex;
 
 use super::invocation_data::{StoredTrace, TelemetryLog};
+use crate::otlp::span_link_extractor::SpanLinks;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvocationState {
@@ -67,6 +68,9 @@ pub struct InvocationEntry {
     /// Span name derived from the same pre-masking extraction, set only when
     /// DASH0_ENABLE_API_GATEWAY_SPAN_NAME is enabled.
     pub http_span_name: Option<String>,
+    /// Span links to the producers of the event's messages, from the same
+    /// pre-masking extraction: masking and truncation drop Kafka headers.
+    pub raw_event_links: SpanLinks,
     /// DASH0_NEXT: the invocation is over (see `mark_finished`).
     pub finished: bool,
     /// DASH0_NEXT: the spans of the finished invocation were built (see
@@ -104,6 +108,7 @@ impl Default for InvocationEntry {
             spans_received: false,
             raw_event_attributes: Vec::new(),
             http_span_name: None,
+            raw_event_links: SpanLinks::default(),
             finished: false,
             finalized: false,
         }
@@ -221,13 +226,19 @@ pub fn get_event_payload(invocation_id: &str) -> Option<String> {
         .and_then(|e| e.event_payload.clone())
 }
 
-/// Lightweight getter: returns the pre-masking event attributes and HTTP span
-/// name, avoiding a full entry clone.
-pub fn get_raw_event_data(invocation_id: &str) -> (Vec<KeyValue>, Option<String>) {
+/// Lightweight getter: returns the pre-masking event attributes, HTTP span
+/// name and span links, avoiding a full entry clone.
+pub fn get_raw_event_data(invocation_id: &str) -> (Vec<KeyValue>, Option<String>, SpanLinks) {
     INVOCATION_STORE
         .lock()
         .get(invocation_id)
-        .map(|e| (e.raw_event_attributes.clone(), e.http_span_name.clone()))
+        .map(|e| {
+            (
+                e.raw_event_attributes.clone(),
+                e.http_span_name.clone(),
+                e.raw_event_links.clone(),
+            )
+        })
         .unwrap_or_default()
 }
 
