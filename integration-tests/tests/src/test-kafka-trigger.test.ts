@@ -49,8 +49,9 @@ describe.concurrent('Self-managed Kafka trigger', () => {
 
             expect(handlerSpan.links).toHaveLength(1);
             const [link] = handlerSpan.links;
-            expect(link.traceId).toEqual(PRODUCER_TRACE_ID);
-            expect(link.spanId).toEqual(PRODUCER_SPAN_ID);
+            // The Dash0 API returns link IDs base64-encoded.
+            expect(link.traceId).toEqual(Buffer.from(PRODUCER_TRACE_ID, 'hex').toString('base64'));
+            expect(link.spanId).toEqual(Buffer.from(PRODUCER_SPAN_ID, 'hex').toString('base64'));
             const linkAttrs = getAttributesMap(link.attributes);
             expect(linkAttrs['messaging.destination.partition.id']?.stringValue).toEqual('3');
             expect(linkAttrs['kafka.offset']?.intValue).toEqual('2');
