@@ -371,11 +371,11 @@ See [API Gateway and Application Load Balancer](#api-gateway-and-application-loa
 
 ### Span Links
 
-For SQS, SNS, SNS→SQS, Kinesis, Amazon MSK and self-managed Kafka triggers, the handler span gets one link per message to the span context its producer propagated. The context comes from SQS and SNS message attributes, the JSON in a Kinesis record's data, or Kafka record headers.
+For SQS, SNS, SNS→SQS, Kinesis, Amazon MSK and self-managed Kafka triggers, the handler span gets one link per message to the span context its producer propagated. The context comes from SQS and SNS message attributes, the JSON in a Kinesis record's data, or Kafka record headers. For SQS, when neither the message attributes nor an SNS message in the body carry a context, the `AWSTraceHeader` system attribute is used if an X-Ray propagator is configured.
 
 - **Propagators:** the extension reads `traceparent` for `tracecontext` and `X-Amzn-Trace-Id` for `xray` or `xray-lambda` from `OTEL_PROPAGATORS`. When a message carries both, the propagator listed last wins, as in the runtime's composite propagator. When `OTEL_PROPAGATORS` is unset, the layer default applies: `tracecontext,baggage,xray-lambda`, or `tracecontext,baggage` with the Lambda Web Adapter.
 - **Limit:** at most `OTEL_SPAN_LINK_COUNT_LIMIT` links (default `128`); the rest count in the span's `dropped_links_count`.
-- **Kafka links** carry `messaging.destination.partition.id` and `kafka.offset`.
+- **SQS links** carry `messaging.message.id`; **Kafka links** carry `messaging.destination.partition.id` and `kafka.offset`.
 - No links are added when `DASH0_XRAY_TRACES_ENABLED` is set.
 
 #### Resource Attributes (Spans)

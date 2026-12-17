@@ -1,4 +1,6 @@
-use crate::otlp::attributes::{KAFKA_OFFSET, MESSAGING_DESTINATION_PARTITION_ID};
+use crate::otlp::attributes::{
+    KAFKA_OFFSET, MESSAGING_DESTINATION_PARTITION_ID, MESSAGING_MESSAGE_ID,
+};
 use crate::otlp::http_attributes::{int_kv, string_kv};
 use base64::Engine;
 use opentelemetry_proto::tonic::trace::v1::span::Link;
@@ -154,9 +156,11 @@ fn record_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
 }
 
 /// Falls back to the SNS message in the body for SNS → SQS subscriptions
-/// without raw message delivery.
+/// without raw message delivery, then, like the Java AWS SDK instrumentation,
+/// to the `AWSTraceHeader` system attribute. It survives producers whose
+/// message attributes were too full for a `traceparent`.
 fn sqs_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
-    record
+    let mut link = record
         .get("messageAttributes")
         .and_then(|attributes| {
             context_link(propagators, |name| {
@@ -167,6 +171,18 @@ fn sqs_link(record: &Value, propagators: &[Propagator]) -> Option<Link> {
             let body: Value = serde_json::from_str(record.get("body")?.as_str()?).ok()?;
             sns_attributes_link(body.get("MessageAttributes")?, propagators)
         })
+        .or_else(|| {
+            if !propagators.contains(&Propagator::XRay) {
+                return None;
+            }
+            let header = record.get("attributes")?.get("AWSTraceHeader")?.as_str()?;
+            context_link(&[Propagator::XRay], |_| Some(header.to_owned()))
+        })?;
+    if let Some(id) = record.get("messageId").and_then(Value::as_str) {
+        link.attributes
+            .push(string_kv(MESSAGING_MESSAGE_ID, id.to_string()));
+    }
+    Some(link)
 }
 
 fn sns_attributes_link(attributes: &Value, propagators: &[Propagator]) -> Option<Link> {
@@ -405,6 +421,45 @@ mod tests {
             result.dropped_count, 1,
             "a record without a context is no dropped link"
         );
+    }
+
+    // ── SQS AWSTraceHeader and message ID ───────────────────────────
+
+    #[test]
+    fn sqs_falls_back_to_aws_trace_header_after_message_attributes_and_body() {
+        let event = serde_json::json!({ "Records": [
+            { "eventSource": "aws:sqs", "messageId": "m1", "messageAttributes": {},
+              "body": "not json", "attributes": { "AWSTraceHeader": XRAY_HEADER } },
+            { "eventSource": "aws:sqs", "messageId": "m2",
+              "messageAttributes": { "traceparent": { "stringValue": W3C_HEADER } },
+              "attributes": { "AWSTraceHeader": XRAY_HEADER } }
+        ]});
+
+        let result = extract_links_with(&event, &DEFAULT_PROPAGATORS, 128);
+
+        assert_eq!(trace_ids(&result.links), [XRAY_TRACE_ID, W3C_TRACE_ID]);
+        let ids: Vec<_> = result
+            .links
+            .iter()
+            .map(|link| {
+                (
+                    link.attributes[0].key.clone(),
+                    format!("{:?}", link.attributes[0].value),
+                )
+            })
+            .collect();
+        assert_eq!(ids[0].0, "messaging.message.id");
+        assert!(ids[0].1.contains("\"m1\"") && ids[1].1.contains("\"m2\""));
+    }
+
+    #[test]
+    fn sqs_ignores_aws_trace_header_without_an_xray_propagator() {
+        let event = serde_json::json!({ "Records": [{
+            "eventSource": "aws:sqs", "messageAttributes": {},
+            "attributes": { "AWSTraceHeader": XRAY_HEADER }
+        }]});
+        let result = extract_links_with(&event, &[Propagator::TraceContext], 128);
+        assert!(result.links.is_empty());
     }
 
     // ── Kafka ───────────────────────────────────────────────────────
