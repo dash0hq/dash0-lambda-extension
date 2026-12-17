@@ -1,18 +1,15 @@
 from typing import Any
 
 import wrapt
-from opentelemetry.instrumentation.dbapi import DatabaseApiIntegration
 from opentelemetry.trace import SpanKind
 
+from dash0_opentelemetry.instrumentations.shared.dbapi import capture_query_parameters
 from dash0_opentelemetry.libs.general_utils import dash0_safe_execute
 from dash0_opentelemetry.libs.json_utils import dump_with_context
 
 
 def patch_psycopg_for_payload_capture(package: Any) -> None:
-    # Patch the connect function to capture parameters (db.statement.parameters)
-    def new_wrap_connect(original_func, instance, args, kwargs):  # type: ignore
-        kwargs["capture_parameters"] = True
-        return original_func(*args, **kwargs)
+    capture_query_parameters()
 
     # Patch the _new_cursor_factory function to capture all the responses from all the fetch functions
     def patched__new_cursor_factory(original_func, instance, args, kwargs):  # type: ignore
@@ -56,7 +53,6 @@ def patch_psycopg_for_payload_capture(package: Any) -> None:
             )
         return original_response
 
-    wrapt.wrap_function_wrapper(DatabaseApiIntegration, "__init__", new_wrap_connect)
     wrapt.wrap_function_wrapper(
         package, "_new_cursor_factory", patched__new_cursor_factory
     )

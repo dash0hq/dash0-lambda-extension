@@ -10,7 +10,11 @@ class PyMySqlInstrumentor(AbstractInstrumentor):
 
     def install_instrumentation(self) -> None:
         from opentelemetry.instrumentation.pymysql import PyMySQLInstrumentor
+        from dash0_opentelemetry.instrumentations.shared.dbapi import (
+            capture_query_parameters,
+        )
 
+        capture_query_parameters()
         PyMySQLInstrumentor().instrument()
 
 
