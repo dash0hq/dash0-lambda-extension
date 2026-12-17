@@ -80,7 +80,7 @@ async fn receiver() -> (
     std::env::set_var("DASH0_TOKEN", "local-test-token");
     std::env::set_var("DASH0_REQUEST_TIMEOUT", "5000");
     std::env::set_var("DASH0_REQUEST_RETRIES", "0");
-    crate::config::token::init_dash0_token().await;
+    crate::config::get_dash0_token().await;
     Lazy::force(&HTTPS_CLIENT);
     std::fs::remove_file(cert_file).unwrap();
 
