@@ -33,6 +33,8 @@ use prost::Message;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 const SECRET: &str = "XQZ-E2E-SECRET";
+/// In the `location` response header, whose query follows the query rules, not the header rules.
+const LOCATION_SECRET: &str = "XQZ-E2E-LOCATION";
 const INVOCATIONS: usize = 60;
 const SPANS: usize = 20;
 
@@ -143,7 +145,23 @@ fn distro_traces(invocation_id: &str) -> Vec<u8> {
             kv("http.request.header.x-api-key", SECRET),
             kv(
                 "http.response.headers",
-                &format!(r#"{{"x-api-key":"{SECRET}","x-email":"jane"}}"#),
+                &format!(
+                    r#"{{"x-api-key":"{SECRET}","x-email":"jane","location":"https://app.example.com/cb?access_token={LOCATION_SECRET}"}}"#
+                ),
+            ),
+            kv(
+                "db.connection_string",
+                &format!(
+                    "postgres://app:{SECRET}@db.internal:5432/orders?email=jane&sslmode=require"
+                ),
+            ),
+            kv(
+                "messaging.url",
+                &format!("amqp://guest:{SECRET}@mq.internal:5672/orders?email=jane"),
+            ),
+            kv(
+                "http.request.query_string",
+                &format!(r#""email=jane&api_token={SECRET}""#),
             ),
             kv("http.request.body", &body),
             kv(
@@ -571,6 +589,9 @@ enum Expect {
 const PAYLOADS: &[(&str, &str)] = &[
     ("url.full", "DASH0_MASK_QUERY_PARAMS"),
     ("http.request.query", "DASH0_MASK_QUERY_PARAMS"),
+    ("http.request.query_string", "DASH0_MASK_QUERY_PARAMS"),
+    ("db.connection_string", "DASH0_MASK_QUERY_PARAMS"),
+    ("messaging.url", "DASH0_MASK_QUERY_PARAMS"),
     ("http.request.headers", "DASH0_MASK_REQUEST_HEADERS"),
     (
         "http.request.header.x-api-key",
@@ -607,6 +628,15 @@ fn check(e: &Exported, payload: &str, expect: Expect, ctx: &str) {
         }
         Expect::All => match payload {
             "url.full" => assert_eq!(v, "https://api.example.com/x?****", "{ctx}"),
+            // Connection strings keep the host and user; only credentials and values go.
+            "db.connection_string" => assert_eq!(
+                v, "postgres://app:****@db.internal:5432/orders?email=****&sslmode=****",
+                "{ctx}"
+            ),
+            "messaging.url" => assert_eq!(
+                v, "amqp://guest:****@mq.internal:5672/orders?email=****",
+                "{ctx}"
+            ),
             _ if is_log => assert!(v.starts_with(r#"{"message":"****""#), "{ctx}"),
             _ => assert_eq!(v, "****", "{ctx}"),
         },
@@ -804,6 +834,28 @@ async fn every_mask_variable_shapes_the_exported_payloads() {
                 others
             };
             check(&e, payload, expect, &name);
+        }
+        // The `location` header's query follows the query rules; `all` for the response
+        // headers replaces the whole map first.
+        let expect_of = |v: &str| {
+            if var.is_none() || var == Some(v) {
+                own
+            } else {
+                others
+            }
+        };
+        let headers = &e.attrs["http.response.headers"];
+        if expect_of("DASH0_MASK_RESPONSE_HEADERS") != All {
+            let query = expect_of("DASH0_MASK_QUERY_PARAMS");
+            assert_eq!(
+                headers.contains(LOCATION_SECRET),
+                matches!(query, Raw | Email),
+                "{name}: location in http.response.headers = {headers}"
+            );
+            assert!(
+                headers.contains("https://app.example.com/cb?"),
+                "{name}: {headers}"
+            );
         }
         check_master_paths(&e, master, &env_vars, &name);
         assert_no_secret_in_log(&r.stdout, &name);
