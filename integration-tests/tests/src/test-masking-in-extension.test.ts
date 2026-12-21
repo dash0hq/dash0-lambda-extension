@@ -71,15 +71,9 @@ const urlOf = (span: any): string | undefined => attr(span, 'url.full') ?? attr(
 const requestBodyLog = (logs: any[]) =>
     logs.find((l) => JSON.stringify(l).includes('http_request_body'));
 
-// Known gap: a URL inside another value isn't query-masked. The test server answers the POST with
-// a `location` header that echoes the request URL, secret included (docs/masking.md, "Still not
-// masked with this setting").
-const withoutLocationHeader = (json: string) =>
-    json.replace(/((?:\\"|')location(?:\\"|'):\s*(?:\\"|'))[^"'\\]*/gi, '$1<url>');
-
 const assertNothingLeaked = (spans: any[], logs: any[]) => {
     for (const span of spans) {
-        const attributes = withoutLocationHeader(JSON.stringify(span.attributes));
+        const attributes = JSON.stringify(span.attributes);
         expect(attributes, `span ${span.name} leaked the secret`).not.toContain(SECRET);
     }
     for (const log of logs) {

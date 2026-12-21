@@ -11,7 +11,7 @@ There are four test locations:
   - The Python distro writes `requests` headers as a Python dict repr, not JSON. The scanner now accepts single-quoted reprs.
   - The Node distro writes form bodies as a quoted string. These are now masked by field name.
 
-  A third finding is left as a known gap: a `Location` response header repeats the request URL, query included. The test skips that one value.
+  A third finding: a `Location` response header repeats the request URL, query included. Its query is now masked with `DASH0_MASK_QUERY_PARAMS`, in a JSON map, a Python dict repr or `http.response.header.location`.
 - **inventory**: `src/otlp/payload_masking_inventory_tests.rs`, covering every attribute the three distros write (see [Inventory](#inventory)).
 
 ## Docs sections
@@ -38,7 +38,7 @@ There are four test locations:
 | Payloads that are strings: SQS messages | `MessageBody` / `^Body$` patterns | docs `docs_sqs_messages` |
 | Payloads that are strings: Kafka and RabbitMQ | patterns (see disagreement 1), `QUERY_PARAMS=all`, `RESPONSE_BODY=all` | docs `docs_kafka_message_with_patterns`, `docs_kafka_and_rabbitmq_all` |
 | Payloads that are strings: Redis commands | patterns leave the command; `REQUEST_BODY=all` masks it; object replies by key | docs `docs_redis_commands` |
-| Payloads that are not masked | still unmasked with `all` everywhere: `db.postgresql.values`, MySQL `db.statement`, `db.statement.parameters`, FastAPI `http.request.query_string` | docs `docs_payloads_that_stay_unmasked` (asserted unchanged as known gaps) |
+| Payloads that are not masked | still unmasked with `all` everywhere: `db.postgresql.values`, MySQL `db.statement`, `db.statement.parameters` | docs `docs_payloads_that_stay_unmasked` (asserted unchanged as known gaps) |
 | Payloads that are not masked | masked by the extension: gRPC payloads, MongoDB commands, Python HTTP bodies and headers | docs `docs_payloads_the_extension_masks_in_every_runtime` |
 | Masking in the extension (experimental) | every example in the section | docs `docs_extension_section_examples` generates them (`-- --nocapture` prints the Markdown); pipeline `disabled_exports_payloads_as_received`; OTLP log records, including `all` leaving log bodies alone: pipeline `otlp_logs_are_masked_on_export` |
 | `DASH0_MASK_IN_EXTENSION` unset | nothing new masked | pipeline `disabled_exports_payloads_as_received`; e2e `flag unset` |
@@ -63,23 +63,26 @@ The exporter sends only over HTTPS, so the test reads the payloads through a sea
 
 | expect | Entries | Node.js | Python | Java | Asserted |
 |---|---:|---:|---:|---:|---|
-| `masked` | 161 | 50 | 56 | 55 | secret gone with the defaults; a custom rule replaces the defaults; `all` replaces the value (for a URL, the query); `[]` leaves it |
-| `gap` | 72 | 14 | 31 | 27 | unchanged, with a reason (known gap) |
+| `masked` | 164 | 52 | 57 | 55 | secret gone with the defaults; a custom rule replaces the defaults; `all` replaces the value (for a URL, the query); `[]` leaves it |
+| `gap` | 69 | 12 | 30 | 27 | unchanged, with a reason (known gap) |
 | `not-sensitive` | 50 | 27 | 21 | 2 | unchanged, with a reason |
 | `elsewhere` | 10 | 3 | 3 | 4 | unchanged at export: the Lambda event and return value, env vars, the Java spandump file |
 
-By inventory row: 126 rows are only masked, 43 only gap and 20 only not-sensitive. Another 15 rows are split across two expects; for example, SQS payload keys are masked while the `MessageBody` string is a gap. 8 rows are `elsewhere`, and 2 `(none)` rows are skipped on purpose.
+By inventory row: 129 rows are only masked, 40 only gap and 20 only not-sensitive. Another 15 rows are split across two expects; for example, SQS payload keys are masked while the `MessageBody` string is a gap. 8 rows are `elsewhere`, and 2 `(none)` rows are skipped on purpose.
 
 Completeness tests fail when an inventory row has no fixture entry, or when an entry points at no row.
 
-One gap was promoted to masked: MongoDB `db.statement` / `db.query.text` (with `db.system` or `db.system.name` = `mongodb`) is now masked as a request body.
+These gaps were promoted to masked:
+
+- MongoDB `db.statement` / `db.query.text` (with `db.system` or `db.system.name` = `mongodb`), as a request body.
+- `db.connection_string` and `messaging.url`, with `DASH0_MASK_QUERY_PARAMS`: the password in `scheme://user:password@host` counts as the key `password`, and `name=value` pairs are masked by name. Unit test `connection_strings_keep_everything_but_credentials`.
+- FastAPI `http.request.query_string`, with `DASH0_MASK_QUERY_PARAMS`, through the quoted form-body path.
+- The query of a `Location` response header. Unit test `location_headers_mask_their_query_with_the_query_rules`.
 
 These gaps were left as they are because masking them safely is not cheap:
 
 | Gap | Why |
 |---|---|
-| FastAPI `http.request.query_string` | It is a JSON-quoted raw query. |
-| `messaging.url`, `db.connection_string` | They need a userinfo shape. |
 | `messaging.header.<name>` | The key has no direction. |
 | Elasticsearch `db.query.text` | `.*key.*` would match DSL words such as `keyword`. |
 | Java Kafka byte-array headers | They need a new parser. |

@@ -64,6 +64,9 @@ whose patterns are all invalid falls back to the next variable instead of maskin
 | `http.request.headers` (JSON), `http.request.header.<name>`, `rpc.grpc.request.metadata.<key>` | `DASH0_MASK_REQUEST_HEADERS` | JSON by key; per-name attributes by the name suffix (string or string array) |
 | `http.response.headers`, `http.response.header.<name>`, `rpc.grpc.response.metadata.<key>` | `DASH0_MASK_RESPONSE_HEADERS` | as request headers |
 | `http.request.query` (JSON), `url.query`, `url.full`, `http.url`, `http.target` | `DASH0_MASK_QUERY_PARAMS` | query parameters by percent-decoded name; scheme, host, path, fragment kept |
+| `http.request.query_string` (FastAPI, a JSON string literal) | `DASH0_MASK_QUERY_PARAMS` | unwrapped, then as a form body |
+| `db.connection_string`, `messaging.url` | `DASH0_MASK_QUERY_PARAMS` | the password in `scheme://user:password@host` as the key `password`; `name=value` pairs after `?`, `&`, `;` or whitespace (URL, JDBC, ADO.NET, libpq). `all` masks those values only, not the host |
+| `location` in `http.response.headers`, `http.response.header.location` | `DASH0_MASK_QUERY_PARAMS`, after the header rules | the URL's query, as `url.full` |
 | `messaging.produce.body`, `messaging.publish.body` with `messaging.system=rabbitmq` | `DASH0_MASK_QUERY_PARAMS` | as body (keeps Node's footnote-2 behaviour) |
 | Java `messaging.message.payload` / `.headers` / `.body` | producer span: query params (body: request body); consumer span: response body | direction comes from the span kind; unknown kind is not masked |
 | `dash0_payload` HTTP body logs | request / response body | the log's `message` only, wrapper keys untouched |
@@ -76,7 +79,7 @@ Attribute keys are never matched against the rules: the defaults would hit
 Not covered (explicit, tested as expected gaps where the inventory lists them):
 `exception.message`/`.stacktrace`, `gen_ai.*`/`llm.*`/`traceloop.*` prompts,
 `db.query.parameter.<i>`/`db.statement.parameters` (no keys), `messaging.header.<name>`,
-`messaging.url`/`db.connection_string` credentials, `http.client_ip`, function stdout from the
+`http.client_ip`, function stdout from the
 Telemetry API, log attributes with user-chosen keys.
 
 ## Reviewer objections and how they were resolved

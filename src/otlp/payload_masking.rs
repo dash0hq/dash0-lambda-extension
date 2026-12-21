@@ -180,6 +180,9 @@ pub enum Shape {
     Query,
     /// A single header/metadata value whose name is the attribute key suffix.
     Named,
+    /// A connection string: the password in `scheme://user:password@host` (matched as the key
+    /// `password`) and `name=value` pairs after `?`, `&`, `;` or whitespace.
+    Connection,
 }
 
 const NAMED_PREFIXES: &[(&str, Kind)] = &[
@@ -220,9 +223,11 @@ fn classify<'a>(
         | "db.response.body" => (Kind::ResponseBody, Shape::Body),
         "http.request.headers" => (Kind::RequestHeaders, Shape::Body),
         "http.response.headers" => (Kind::ResponseHeaders, Shape::Body),
-        "http.request.query" => (Kind::QueryParams, Shape::Body),
+        // FastAPI writes the raw query as a JSON string literal; the body masker unwraps it.
+        "http.request.query" | "http.request.query_string" => (Kind::QueryParams, Shape::Body),
         "url.query" => (Kind::QueryParams, Shape::Query),
         "url.full" | "http.url" | "http.target" => (Kind::QueryParams, Shape::Url),
+        "db.connection_string" | "messaging.url" => (Kind::QueryParams, Shape::Connection),
         // The Node distro masks messages sent to Kafka and RabbitMQ with the query-parameter
         // rules (docs/masking.md, footnote 2); keep that so the documented examples hold.
         "messaging.produce.body" => (Kind::QueryParams, Shape::Body),
@@ -287,6 +292,134 @@ pub fn mask_attributes(attrs: &mut [KeyValue], rules: &PayloadRules, span_kind: 
             mask_any_value(value, rule, shape);
         }
     }
+    mask_location_headers(attrs, &rules.query_params);
+}
+
+/// A `Location` response header repeats a URL, often the request URL or an OAuth redirect with
+/// `code` or `access_token`: mask its query like `url.full`, after the header rules ran.
+fn mask_location_headers(attrs: &mut [KeyValue], query: &Rule) {
+    if query.is_empty() {
+        return;
+    }
+    for kv in attrs.iter_mut() {
+        let in_map = match kv.key.as_str() {
+            "http.response.headers" => true,
+            "http.response.header.location" => false,
+            _ => continue,
+        };
+        let strings: Vec<&mut String> = match kv.value.as_mut().and_then(|v| v.value.as_mut()) {
+            Some(Value::StringValue(s)) => vec![s],
+            Some(Value::ArrayValue(arr)) => arr
+                .values
+                .iter_mut()
+                .filter_map(|v| match v.value.as_mut() {
+                    Some(Value::StringValue(s)) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            _ => continue,
+        };
+        for s in strings {
+            let masked = if in_map {
+                mask_location_in_map(s, query)
+            } else {
+                mask_str(s, query, Shape::Url)
+            };
+            if let Cow::Owned(masked) = masked {
+                *s = masked;
+            }
+        }
+    }
+}
+
+/// Mask the query of the `location` value in a JSON map or the Python `repr()` of a dict.
+fn mask_location_in_map<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
+    let b = s.as_bytes();
+    let Some(q) = s.find(['"', '\'']).map(|i| b[i]) else {
+        return Cow::Borrowed(s);
+    };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != q {
+            i += 1;
+            continue;
+        }
+        let Some(key_end) = string_end(b, i, q) else {
+            break;
+        };
+        let key = &s[i + 1..key_end];
+        i = key_end + 1;
+        let rest = s[i..].trim_start();
+        let Some(value) = rest.strip_prefix(':').map(str::trim_start) else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("location") || value.as_bytes().first() != Some(&q) {
+            continue;
+        }
+        let v = s.len() - value.len();
+        let v_end = string_end(b, v, q).unwrap_or(b.len());
+        return match mask_str(&s[v + 1..v_end], rule, Shape::Url) {
+            Cow::Borrowed(_) => Cow::Borrowed(s),
+            Cow::Owned(url) => Cow::Owned(format!("{}{}{}", &s[..=v], url, &s[v_end..])),
+        };
+    }
+    Cow::Borrowed(s)
+}
+
+/// Mask a connection string: see [`Shape::Connection`]. Scheme, host, port, path and the
+/// user name are kept. With `all`, the password and every pair value are replaced.
+pub fn mask_connection_string<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
+    let b = s.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pairs_from = 0;
+    if let Some(scheme) = s.find("://") {
+        let a = scheme + 3;
+        let authority_end = s[a..].find(['/', '?', '#', ';']).map_or(s.len(), |i| a + i);
+        if let Some(at) = s[a..authority_end].rfind('@') {
+            if let Some(colon) = s[a..a + at].find(':') {
+                if rule.matches("password") {
+                    ranges.push((a + colon + 1, a + at));
+                }
+            }
+        }
+        pairs_from = authority_end;
+    }
+    let is_sep = |c: u8| matches!(c, b'?' | b'&' | b';' | b'#') || c.is_ascii_whitespace();
+    let mut i = pairs_from;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && !is_sep(b[i]) && b[i] != b'=' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'=' {
+            let v = i + 1;
+            // libpq quotes values with spaces: `password='a b'`.
+            let v_end = if b.get(v) == Some(&b'\'') {
+                s[v + 1..].find('\'').map_or(b.len(), |e| v + e + 2)
+            } else {
+                v + s[v..].bytes().position(is_sep).unwrap_or(s.len() - v)
+            };
+            if rule.matches(&percent_decode(&s[start..i])) && &s[v..v_end] != MASKED {
+                ranges.push((v, v_end));
+            }
+            i = v_end;
+        }
+        while i < b.len() && is_sep(b[i]) {
+            i += 1;
+        }
+    }
+    if ranges.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for (from, to) in ranges {
+        out.push_str(&s[copied..from]);
+        out.push_str(MASKED);
+        copied = to;
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
 }
 
 fn mask_any_value(value: &mut AnyValue, rule: &Rule, shape: Shape) {
@@ -334,6 +467,8 @@ pub fn mask_str<'a>(s: &'a str, rule: &Rule, shape: Shape) -> Cow<'a, str> {
         return match (shape, s.find('?')) {
             (Shape::Url, Some(q)) => Cow::Owned(format!("{}{}", &s[..=q], MASKED)),
             (Shape::Url, None) => Cow::Borrowed(s),
+            // `all` on a connection string hides the credentials, not the host.
+            (Shape::Connection, _) => mask_connection_string(s, rule),
             _ => Cow::Owned(MASKED.to_string()),
         };
     }
@@ -348,6 +483,7 @@ pub fn mask_str<'a>(s: &'a str, rule: &Rule, shape: Shape) -> Cow<'a, str> {
         },
         Shape::Query => mask_query(s, rule),
         Shape::Body => mask_body(s, rule),
+        Shape::Connection => mask_connection_string(s, rule),
     }
 }
 
@@ -948,6 +1084,132 @@ mod tests {
             mask_str("/a?flag&key=", rule, Shape::Url),
             "/a?flag&key=****"
         );
+    }
+
+    #[test]
+    fn connection_strings_keep_everything_but_credentials() {
+        let masked = |vars: &[(&str, &str)], key: &str, value: &str| {
+            let mut attrs = vec![kv(key, value)];
+            mask_attributes(&mut attrs, &rules(vars), 0);
+            get(&attrs, key).to_string()
+        };
+        let defaults: &[(&str, &str)] = &[];
+        let cases = [
+            (
+                "postgres://app:S3CR3T@db.internal:5432/orders?sslmode=require&password=x",
+                "postgres://app:****@db.internal:5432/orders?sslmode=require&password=****",
+            ),
+            // `@` in the password: the host starts after the last one.
+            (
+                "redis://:p@ss@cache.internal:6379/0",
+                "redis://:****@cache.internal:6379/0",
+            ),
+            (
+                "Server=tcp:db,1433;Database=orders;User Id=app;Password=S3CR3T;",
+                "Server=tcp:db,1433;Database=orders;User Id=app;Password=****;",
+            ),
+            (
+                "host=db user=app password='a b c' dbname=orders",
+                "host=db user=app password=**** dbname=orders",
+            ),
+            (
+                "jdbc:sqlserver://db:1433;user=app;password=S3CR3T",
+                "jdbc:sqlserver://db:1433;user=app;password=****",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(masked(defaults, "db.connection_string", input), expected);
+        }
+        assert_eq!(
+            masked(defaults, "messaging.url", "amqp://guest:S3CR3T@mq:5672/"),
+            "amqp://guest:****@mq:5672/"
+        );
+        // No password, nothing to mask.
+        assert!(matches!(
+            mask_connection_string(
+                "amqp://guest@mq:5672/?heartbeat=10",
+                &rules(&[]).query_params
+            ),
+            Cow::Borrowed(_)
+        ));
+        // A custom rule replaces the defaults: the userinfo password counts as `password`.
+        let email = [("DASH0_MASK_QUERY_PARAMS", r#"[".*email.*"]"#)];
+        assert_eq!(
+            masked(
+                &email,
+                "db.connection_string",
+                "mongodb://a:pw@h/db?email=jane"
+            ),
+            "mongodb://a:pw@h/db?email=****"
+        );
+        let all = [("DASH0_MASK_QUERY_PARAMS", "all")];
+        assert_eq!(
+            masked(
+                &all,
+                "db.connection_string",
+                "postgres://app:pw@db:5432/orders?sslmode=require"
+            ),
+            "postgres://app:****@db:5432/orders?sslmode=****"
+        );
+        let none = [("DASH0_MASK_QUERY_PARAMS", "[]")];
+        assert_eq!(
+            masked(&none, "db.connection_string", "redis://:pw@h"),
+            "redis://:pw@h"
+        );
+    }
+
+    #[test]
+    fn location_headers_mask_their_query_with_the_query_rules() {
+        let mask = |vars: &[(&str, &str)], attrs: &mut Vec<KeyValue>| {
+            mask_attributes(attrs, &rules(vars), 2)
+        };
+        let mut attrs = vec![
+            kv(
+                "http.response.headers",
+                r#"{"x-api-key":"k","Location":"https://h/cb?code=c&access_token=S3CR3T#f","x":"y"}"#,
+            ),
+            kv(
+                "http.request.headers",
+                r#"{"location":"https://h/cb?access_token=S3CR3T"}"#,
+            ),
+        ];
+        mask(&[], &mut attrs);
+        assert_eq!(
+            get(&attrs, "http.response.headers"),
+            r#"{"x-api-key":"****","Location":"https://h/cb?code=c&access_token=****#f","x":"y"}"#
+        );
+        // Only response headers carry a Location.
+        assert_eq!(
+            get(&attrs, "http.request.headers"),
+            r#"{"location":"https://h/cb?access_token=S3CR3T"}"#
+        );
+
+        // The Python distro's dict repr.
+        let mut attrs = vec![kv(
+            "http.response.headers",
+            "{'Content-Type': 'text/html', 'location': '/next?api_token=S3CR3T&page=2'}",
+        )];
+        mask(&[], &mut attrs);
+        assert_eq!(
+            get(&attrs, "http.response.headers"),
+            "{'Content-Type': 'text/html', 'location': '/next?api_token=****&page=2'}"
+        );
+
+        let mut attrs = vec![kv(
+            "http.response.header.location",
+            "https://h/cb?state=1&access_token=S3CR3T",
+        )];
+        mask(&[("DASH0_MASK_QUERY_PARAMS", "all")], &mut attrs);
+        assert_eq!(
+            get(&attrs, "http.response.header.location"),
+            "https://h/cb?****"
+        );
+
+        // `[]` for the query turns it off; the header rules still decide the rest.
+        let headers = r#"{"location":"https://h/cb?access_token=S3CR3T"}"#;
+        let mut attrs = vec![kv("http.response.headers", headers)];
+        mask(&[("DASH0_MASK_QUERY_PARAMS", "[]")], &mut attrs);
+        assert_eq!(get(&attrs, "http.response.headers"), headers);
     }
 
     #[test]

@@ -615,8 +615,8 @@
   "attribute": "messaging.url",
   "key": "messaging.url",
   "shape": "userinfo_url",
-  "expect": "gap",
-  "reason": "credentials in URL userinfo; no masking shape handles userinfo"
+  "expect": "masked",
+  "variable": "DASH0_MASK_QUERY_PARAMS"
  },
  {
   "runtime": "node",
@@ -671,8 +671,8 @@
   "attribute": "db.connection_string",
   "key": "db.connection_string",
   "shape": "userinfo_url",
-  "expect": "gap",
-  "reason": "credentials in URL userinfo; no masking shape handles userinfo"
+  "expect": "masked",
+  "variable": "DASH0_MASK_QUERY_PARAMS"
  },
  {
   "runtime": "node",
@@ -1097,8 +1097,8 @@
   "attribute": "http.request.query",
   "key": "http.request.query_string",
   "shape": "quoted_query",
-  "expect": "gap",
-  "reason": "the FastAPI hook writes the query as `http.request.query_string` (a JSON-quoted raw query string), which is not classified"
+  "expect": "masked",
+  "variable": "DASH0_MASK_QUERY_PARAMS"
  },
  {
   "runtime": "python",

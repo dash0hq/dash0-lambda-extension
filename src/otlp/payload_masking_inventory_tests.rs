@@ -77,7 +77,9 @@ fn value(shape: &str) -> String {
         "text" => format!("login failed for bob: password {SECRET}"),
         "sql" => format!("SELECT * FROM users WHERE password = '{SECRET}'"),
         "params" => format!("('bob', '{SECRET}')"),
-        "userinfo_url" => format!("redis://bob:{SECRET}@cache.internal:6379"),
+        "userinfo_url" => {
+            format!("redis://bob:{SECRET}@cache.internal:6379/0?email=jane&password={SECRET}")
+        }
         "protobuf_text" => format!("user: \"bob\"\npassword: \"{SECRET}\"\n"),
         "kafka_headers" => format!("authorization={:?}", SECRET.as_bytes()),
         "sqs_body" => format!(
@@ -95,7 +97,7 @@ fn value(shape: &str) -> String {
         "prompt" => format!(
             r#"{{"messages":[{{"role":"user","content":"my password is {SECRET}"}}]}}"#
         ),
-        "quoted_query" => format!(r#""password={SECRET}&user=bob""#),
+        "quoted_query" => format!(r#""email=jane&password={SECRET}&user=bob""#),
         "rows" => format!(r#"[["bob","{SECRET}"]]"#),
         // `str()` of a `requests` CaseInsensitiveDict: the Python distro's header format.
         "py_repr" => format!("{{'user': 'bob', 'password': '{SECRET}', 'email': 'jane@example.com'}}"),
@@ -244,6 +246,10 @@ fn inventory_variable_all_masks_whole_value() {
             "url" | "target" => {
                 let v = sample(&row.shape);
                 format!("{}?{MASKED}", &v[..v.find('?').unwrap()])
+            }
+            // `all` on a connection string hides the credentials, not the host.
+            "userinfo_url" => {
+                "redis://bob:****@cache.internal:6379/0?email=****&password=****".to_string()
             }
             _ => MASKED.to_string(),
         };

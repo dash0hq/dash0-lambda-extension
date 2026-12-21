@@ -501,12 +501,6 @@ fn docs_payloads_that_stay_unmasked() {
             "SELECT * FROM users WHERE password = 'hunter2'",
             &[("db.system", "mysql")],
         ),
-        // Python FastAPI: docs/masking.md lists `http.request.query`, the distro writes this key
-        (
-            "http.request.query_string",
-            "\"email=jane%40example.com&password=hunter2\"",
-            &[],
-        ),
         // Python psycopg
         (
             "db.statement.parameters",
@@ -587,6 +581,24 @@ fn docs_extension_section_examples() {
             &[],
             r#"{"orderId":42,"total":1.50,"apiToken":"XQZSECRET","email":"jane"}"#,
         ),
+        (
+            "`db.connection_string`, default patterns",
+            "db.connection_string",
+            &[],
+            "postgres://app:XQZSECRET@db.internal:5432/orders?sslmode=require",
+        ),
+        (
+            "`http.response.headers` with a `Location` header, default patterns",
+            "http.response.headers",
+            &[],
+            r#"{"content-type":"text/html","location":"https://app/cb?code=42&access_token=XQZSECRET"}"#,
+        ),
+        (
+            "`http.request.query_string` (Python FastAPI), default patterns",
+            "http.request.query_string",
+            &[],
+            r#""email=jane&api_token=XQZSECRET""#,
+        ),
     ];
     let expected = [
         "https://h/p?token=****&email=jane&page=1",
@@ -595,6 +607,9 @@ fn docs_extension_section_examples() {
         "email=jane&password=****&orderId=42",
         "****",
         r#"{"orderId":42,"total":1.50,"apiToken":"****","email":"jane"}"#,
+        "postgres://app:****@db.internal:5432/orders?sslmode=require",
+        r#"{"content-type":"text/html","location":"https://app/cb?code=42&access_token=****"}"#,
+        r#""email=jane&api_token=****""#,
     ];
     for ((title, key, vars, input), expected) in examples.iter().zip(expected) {
         let output = out(vars, key, input);
