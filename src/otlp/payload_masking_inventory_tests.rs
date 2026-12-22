@@ -206,8 +206,12 @@ fn inventory_secrets_are_masked_with_defaults() {
         };
         let out = row.masked(&rules(&vars));
         let ctx = row.ctx();
-        assert!(!out.contains(SECRET), "{ctx}: secret leaked: {out}");
-        if row.shape != "named" && row.shape != "redis" {
+        assert!(
+            !out.contains(&secret_in(&row.shape)),
+            "{ctx}: secret leaked: {out}"
+        );
+        // A named header, a Kafka header (`name=[bytes]`) and a Redis command hold one value.
+        if !matches!(row.shape.as_str(), "named" | "kafka_headers" | "redis") {
             assert!(out.contains("bob"), "{ctx}: non-secret data lost: {out}");
             assert!(out.contains("email"), "{ctx}: non-matching key lost: {out}");
         }
@@ -221,10 +225,10 @@ fn inventory_custom_rule_replaces_defaults_for_its_variable() {
         .filter(|r| r.shape != "redis")
     {
         let ctx = row.ctx();
-        if row.shape == "named" {
-            // The header name is the key suffix; a rule that doesn't name it keeps the value.
+        if row.shape == "named" || row.shape == "kafka_headers" {
+            // One header: a rule that doesn't name it keeps the value.
             let r = rules(&[(row.variable.as_str(), r#"["^x-custom$"]"#)]);
-            assert_eq!(row.masked(&r), sample("named"), "{ctx}");
+            assert_eq!(row.masked(&r), row.value(), "{ctx}");
             continue;
         }
         let r = rules(&[(row.variable.as_str(), r#"[".*email.*"]"#)]);

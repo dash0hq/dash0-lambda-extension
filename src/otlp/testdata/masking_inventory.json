@@ -2569,8 +2569,8 @@
   "key": "messaging.message.headers",
   "shape": "kafka_headers",
   "span_kind": 4,
-  "expect": "gap",
-  "reason": "Java renders Kafka header values as byte arrays (`name=[83, 51, …]`); only `all` masks them"
+  "expect": "masked",
+  "variable": "DASH0_MASK_QUERY_PARAMS"
  },
  {
   "runtime": "java",
@@ -2591,8 +2591,8 @@
   "key": "messaging.message.headers",
   "shape": "kafka_headers",
   "span_kind": 5,
-  "expect": "gap",
-  "reason": "Java renders Kafka header values as byte arrays (`name=[83, 51, …]`); only `all` masks them"
+  "expect": "masked",
+  "variable": "DASH0_MASK_RESPONSE_BODY"
  },
  {
   "runtime": "java",

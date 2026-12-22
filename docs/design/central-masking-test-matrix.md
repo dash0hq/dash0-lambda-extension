@@ -63,19 +63,20 @@ The exporter sends only over HTTPS, so the test reads the payloads through a sea
 
 | expect | Entries | Node.js | Python | Java | Asserted |
 |---|---:|---:|---:|---:|---|
-| `masked` | 164 | 52 | 57 | 55 | secret gone with the defaults; a custom rule replaces the defaults; `all` replaces the value (for a URL, the query); `[]` leaves it |
-| `gap` | 69 | 12 | 30 | 27 | unchanged, with a reason (known gap) |
+| `masked` | 166 | 52 | 57 | 57 | secret gone with the defaults; a custom rule replaces the defaults; `all` replaces the value (for a URL, the query); `[]` leaves it |
+| `gap` | 67 | 12 | 30 | 25 | unchanged, with a reason (known gap) |
 | `not-sensitive` | 50 | 27 | 21 | 2 | unchanged, with a reason |
 | `elsewhere` | 10 | 3 | 3 | 4 | unchanged at export: the Lambda event and return value, env vars, the Java spandump file |
 
-By inventory row: 129 rows are only masked, 40 only gap and 20 only not-sensitive. Another 15 rows are split across two expects; for example, SQS payload keys are masked while the `MessageBody` string is a gap. 8 rows are `elsewhere`, and 2 `(none)` rows are skipped on purpose.
+By inventory row: 131 rows are only masked, 38 only gap and 20 only not-sensitive. Another 15 rows are split across two expects; for example, SQS payload keys are masked while the `MessageBody` string is a gap. 8 rows are `elsewhere`, and 2 `(none)` rows are skipped on purpose.
 
 Completeness tests fail when an inventory row has no fixture entry, or when an entry points at no row.
 
 These gaps were promoted to masked:
 
 - MongoDB `db.statement` / `db.query.text` (with `db.system` or `db.system.name` = `mongodb`), as a request body.
-- `db.connection_string` and `messaging.url`, with `DASH0_MASK_QUERY_PARAMS`: the password in `scheme://user:password@host` counts as the key `password`, and `name=value` pairs are masked by name. Unit test `connection_strings_keep_everything_but_credentials`.
+- `db.connection_string` and `messaging.url`, with `DASH0_MASK_QUERY_PARAMS`: the password in `scheme://user:password@host` counts as the key `password`, and `name=value` pairs are masked by name. Unit tests `connection_strings_keep_everything_but_credentials` and `probed_connection_strings`.
+- Java Kafka headers (`messaging.message.headers`, one `name=[bytes]` string per header), by header name: they count as form pairs.
 - FastAPI `http.request.query_string`, with `DASH0_MASK_QUERY_PARAMS`, through the quoted form-body path.
 - The query of a `Location` response header. Unit test `location_headers_mask_their_query_with_the_query_rules`.
 
@@ -85,7 +86,6 @@ These gaps were left as they are because masking them safely is not cheap:
 |---|---|
 | `messaging.header.<name>` | The key has no direction. |
 | Elasticsearch `db.query.text` | `.*key.*` would match DSL words such as `keyword`. |
-| Java Kafka byte-array headers | They need a new parser. |
 
 ## Docs and extension disagreements
 

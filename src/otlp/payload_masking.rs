@@ -342,104 +342,236 @@ fn mask_location_headers(attrs: &mut [KeyValue], query: &Rule) {
     }
 }
 
-/// Mask the query of the `location` value in a JSON map or the Python `repr()` of a dict.
+/// Mask the query of every `location` value, a string or an array of strings, in a JSON map or
+/// the Python `repr()` of a dict (either quote style).
 fn mask_location_in_map<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     let b = s.as_bytes();
-    let Some(q) = s.find(['"', '\'']).map(|i| b[i]) else {
-        return Cow::Borrowed(s);
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
     };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] != q {
+        if !opens_string(b[i], b'\'') {
             i += 1;
             continue;
         }
+        // Every string, key or value, is consumed whole, so quotes inside values don't count.
         let Some(key_end) = string_end(b, i) else {
             break;
         };
         let key = &s[i + 1..key_end];
         i = key_end + 1;
-        let rest = s[i..].trim_start();
-        let Some(value) = rest.strip_prefix(':').map(str::trim_start) else {
-            continue;
-        };
-        if !key.eq_ignore_ascii_case("location") || value.as_bytes().first() != Some(&q) {
+        let colon = skip_ws(i);
+        if b.get(colon) != Some(&b':') || !key.eq_ignore_ascii_case("location") {
             continue;
         }
-        let v = s.len() - value.len();
-        let v_end = string_end(b, v).unwrap_or(b.len());
-        return match mask_str(&s[v + 1..v_end], rule, Shape::Url) {
-            Cow::Borrowed(_) => Cow::Borrowed(s),
-            Cow::Owned(url) => Cow::Owned(format!("{}{}{}", &s[..=v], url, &s[v_end..])),
-        };
+        let v = skip_ws(colon + 1);
+        let v_end = value_end(b, v, b'\'');
+        let mut k = v;
+        while k < v_end {
+            if !opens_string(b[k], b'\'') {
+                k += 1;
+                continue;
+            }
+            let str_end = string_end(b, k).unwrap_or(v_end).min(v_end);
+            if let Cow::Owned(url) = mask_str(&s[k + 1..str_end], rule, Shape::Url) {
+                edits.push((k + 1, str_end, url));
+            }
+            k = str_end + 1;
+        }
+        i = v_end.max(i);
     }
-    Cow::Borrowed(s)
+    if edits.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for (from, to, text) in edits {
+        out.push_str(&s[copied..from]);
+        out.push_str(&text);
+        copied = to;
+    }
+    out.push_str(&s[copied..]);
+    Cow::Owned(out)
 }
 
-/// Index of the `@` that ends `user:password@` in `rest` (the text after `://`), if any.
-/// Passwords are often written unencoded, so `/`, `?`, `#`, `;` and `@` can occur in them: take
-/// the last `@` before any whitespace whose prefix has a `:` and doesn't look like a query
-/// (`&`, or `=` after a `?`), so an `@` in a query value such as `?email=a@b` isn't taken.
-fn userinfo_end(rest: &str) -> Option<usize> {
-    let region = &rest[..rest
+/// End of `scheme://` when `s` starts with a URL scheme (`postgres://`, `jdbc:sqlserver://`),
+/// not when `://` only appears in a later value such as `Url=http://x`.
+fn url_scheme_end(s: &str) -> Option<usize> {
+    let i = s.find("://")?;
+    let mut scheme = s[..i].bytes();
+    let first = scheme.next()?;
+    (first.is_ascii_alphabetic()
+        && scheme.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-' | b':')))
+    .then_some(i + 3)
+}
+
+/// Whether the text between `://` (or a `,` between hosts) and a candidate `@` can be
+/// `user:password`: not when it already holds `name=value` pairs (`;user=app@srv`, `&a=b`)
+/// or a path followed by a query (`/db?x@y`).
+fn could_be_userinfo(prefix: &str) -> bool {
+    let pairs = prefix
+        .find([';', '&', '?'])
+        .is_some_and(|i| prefix[i..].contains('='));
+    let path_then_query = prefix
+        .find('/')
+        .is_some_and(|i| prefix[i..].contains(['?', '#']));
+    !pairs && !path_then_query
+}
+
+fn is_host_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'%' | b':' | b'[' | b']')
+}
+
+/// The password ranges of every `user:password@host` in the authority starting at `a`
+/// (several hosts separated by `,` each may carry one), and where the authority ends.
+/// Passwords are often written unencoded, so `/`, `?`, `#`, `;` and `@` can occur in them:
+/// an `@` ends the userinfo only when a host follows it up to `/`, `?`, `#`, `;`, `,`,
+/// whitespace or the end.
+fn userinfo_passwords(s: &str, a: usize) -> (Vec<(usize, usize)>, usize) {
+    let b = s.as_bytes();
+    let region_end = s[a..]
         .bytes()
         .position(|c| c.is_ascii_whitespace())
-        .unwrap_or(rest.len())];
-    region.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
-        let prefix = &region[..at];
-        let in_query =
-            prefix.contains('&') || prefix.find('?').is_some_and(|q| prefix[q..].contains('='));
-        prefix.contains(':') && !in_query
-    })
+        .map_or(s.len(), |i| a + i);
+    let mut ranges = Vec::new();
+    let mut from = a;
+    loop {
+        let at = s[from..region_end]
+            .match_indices('@')
+            .map(|(i, _)| from + i)
+            .find(|&at| {
+                let host_end = (at + 1..region_end)
+                    .find(|&j| !is_host_byte(b[j]))
+                    .unwrap_or(region_end);
+                host_end > at + 1
+                    && (host_end == region_end
+                        || matches!(b[host_end], b'/' | b'?' | b'#' | b';' | b','))
+                    && could_be_userinfo(&s[from..at])
+            });
+        let host = match at {
+            Some(at) => {
+                if let Some(colon) = s[from..at].find(':') {
+                    if from + colon + 1 < at {
+                        ranges.push((from + colon + 1, at));
+                    }
+                }
+                at + 1
+            }
+            None => from,
+        };
+        let host_end = (host..region_end)
+            .find(|&j| !is_host_byte(b[j]))
+            .unwrap_or(region_end);
+        if at.is_some() && b.get(host_end) == Some(&b',') {
+            from = host_end + 1;
+            continue;
+        }
+        let authority_end = s[host..]
+            .find(['/', '?', '#', ';'])
+            .map_or(s.len(), |i| host + i);
+        return (ranges, authority_end);
+    }
 }
 
+/// Pair names that say where the database is and who connects, not how: `all` keeps them.
+const KEPT_BY_ALL: &[&str] = &[
+    "server",
+    "host",
+    "hostaddr",
+    "data source",
+    "address",
+    "addr",
+    "network address",
+    "port",
+    "database",
+    "databasename",
+    "dbname",
+    "initial catalog",
+    "user",
+    "user id",
+    "uid",
+    "username",
+    "user name",
+];
+
 /// Mask a connection string: see [`Shape::Connection`]. Scheme, host, port, path and the
-/// user name are kept. With `all`, the password and every pair value are replaced.
+/// user name are kept. With `all`, the password and every pair value except the ones in
+/// [`KEPT_BY_ALL`] are replaced.
 pub fn mask_connection_string<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     let b = s.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut pairs_from = 0;
-    if let Some(scheme) = s.find("://") {
-        let a = scheme + 3;
-        let host = match userinfo_end(&s[a..]) {
-            Some(at) => {
-                if let Some(colon) = s[a..a + at].find(':') {
-                    if rule.matches("password") {
-                        ranges.push((a + colon + 1, a + at));
-                    }
-                }
-                a + at + 1
-            }
-            None => a,
-        };
-        pairs_from = s[host..]
-            .find(['/', '?', '#', ';'])
-            .map_or(s.len(), |i| host + i);
+    if let Some(a) = url_scheme_end(s) {
+        let (passwords, authority_end) = userinfo_passwords(s, a);
+        if rule.matches("password") {
+            ranges = passwords;
+        }
+        pairs_from = authority_end;
     }
-    let is_sep = |c: u8| matches!(c, b'?' | b'&' | b';' | b'#') || c.is_ascii_whitespace();
+    // ADO.NET and JDBC separate pairs with `;` and allow spaces in names and values
+    // (`User Id=app`); libpq separates them with whitespace (`host=db password=x`).
+    let ws_sep = !s[pairs_from..].contains(';');
+    let is_sep =
+        |c: u8| matches!(c, b'?' | b'&' | b';' | b'#') || (ws_sep && c.is_ascii_whitespace());
+    let skip_spaces = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        i
+    };
     let mut i = pairs_from;
     while i < b.len() {
+        while i < b.len() && (is_sep(b[i]) || b[i].is_ascii_whitespace()) {
+            i += 1;
+        }
         let start = i;
         while i < b.len() && !is_sep(b[i]) && b[i] != b'=' {
             i += 1;
         }
-        if i < b.len() && b[i] == b'=' {
-            let v = i + 1;
-            // libpq quotes values with spaces: `password='a b'`.
-            let v_end = if b.get(v) == Some(&b'\'') {
-                s[v + 1..].find('\'').map_or(b.len(), |e| v + e + 2)
-            } else {
-                v + s[v..].bytes().position(is_sep).unwrap_or(s.len() - v)
-            };
-            if rule.matches(&percent_decode(&s[start..i])) && &s[v..v_end] != MASKED {
-                ranges.push((v, v_end));
-            }
-            i = v_end;
+        let name = s[start..i].trim();
+        // `Password = x`: spaces around `=`.
+        let eq = skip_spaces(i);
+        if b.get(eq) != Some(&b'=') {
+            continue;
         }
-        while i < b.len() && is_sep(b[i]) {
-            i += 1;
+        let v = skip_spaces(eq + 1);
+        let v_end = match b.get(v) {
+            // Quoted values may hold the separator: libpq `'a b'` (with `\'`), ADO.NET
+            // `"a;b"`, JDBC `{a;b}`.
+            Some(&open @ (b'\'' | b'"' | b'{')) => {
+                let close = if open == b'{' { b'}' } else { open };
+                let mut j = v + 1;
+                while j < b.len() && b[j] != close {
+                    j += if b[j] == b'\\' && open == b'\'' { 2 } else { 1 };
+                }
+                (j + 1).min(b.len())
+            }
+            _ => {
+                let mut end = v + s[v..].bytes().position(is_sep).unwrap_or(s.len() - v);
+                while end > v && b[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                end
+            }
+        };
+        i = v_end.max(eq + 1);
+        let name = percent_decode(name);
+        let kept =
+            matches!(rule, Rule::All) && KEPT_BY_ALL.iter().any(|k| k.eq_ignore_ascii_case(&name));
+        if v_end > v && !kept && rule.matches(&name) && &s[v..v_end] != MASKED {
+            ranges.push((v, v_end));
         }
     }
+    splice_masked(s, ranges)
+}
+
+/// `s` with each range replaced by `****`; borrowed when there are none.
+fn splice_masked(s: &str, ranges: Vec<(usize, usize)>) -> Cow<'_, str> {
     if ranges.is_empty() {
         return Cow::Borrowed(s);
     }
@@ -452,6 +584,31 @@ pub fn mask_connection_string<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     }
     out.push_str(&s[copied..]);
     Cow::Owned(out)
+}
+
+/// Mask a URL: the password of `scheme://user:password@host` (as the key `password`) and the
+/// query parameters by name. With `all`, the password and the whole query string.
+fn mask_url<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
+    let passwords = match url_scheme_end(s) {
+        Some(a) if rule.matches("password") => userinfo_passwords(s, a).0,
+        _ => Vec::new(),
+    };
+    let url = splice_masked(s, passwords);
+    let Some(q) = url.find('?') else {
+        return url;
+    };
+    let query = if matches!(rule, Rule::All) {
+        Some(MASKED.to_string())
+    } else {
+        match mask_query(&url[q + 1..], rule) {
+            Cow::Owned(masked) => Some(masked),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    match query {
+        Some(query) => Cow::Owned(format!("{}?{}", &url[..q], query)),
+        None => url,
+    }
 }
 
 fn mask_any_value(value: &mut AnyValue, rule: &Rule, shape: Shape) {
@@ -497,59 +654,44 @@ fn masked_value() -> AnyValue {
 /// Mask one string value. Returns `Cow::Borrowed` when nothing matched.
 pub fn mask_str<'a>(s: &'a str, rule: &Rule, shape: Shape) -> Cow<'a, str> {
     if matches!(rule, Rule::All) {
-        // `all` on a URL hides the query string, not the host and path.
-        return match (shape, s.find('?')) {
-            (Shape::Url, Some(q)) => Cow::Owned(format!("{}{}", &s[..=q], MASKED)),
-            (Shape::Url, None) => Cow::Borrowed(s),
+        return match shape {
+            // `all` on a URL hides the password and query string, not the host and path.
+            Shape::Url => mask_url(s, rule),
             // `all` on a connection string hides the credentials, not the host.
-            (Shape::Connection, _) => mask_connection_string(s, rule),
+            Shape::Connection => mask_connection_string(s, rule),
             _ => Cow::Owned(MASKED.to_string()),
         };
     }
     match shape {
         Shape::Named => Cow::Owned(MASKED.to_string()),
-        Shape::Url => match s.find('?') {
-            Some(q) => match mask_query(&s[q + 1..], rule) {
-                Cow::Borrowed(_) => Cow::Borrowed(s),
-                Cow::Owned(masked) => Cow::Owned(format!("{}{}", &s[..=q], masked)),
-            },
-            None => Cow::Borrowed(s),
-        },
+        Shape::Url => mask_url(s, rule),
         Shape::Query => mask_query(s, rule),
         Shape::Body => mask_body(s, rule),
         Shape::Connection => mask_connection_string(s, rule),
     }
 }
 
-/// Mask a body by key: JSON (also when cut off), else form-encoded pairs. Plain text is left
-/// alone; only `all` masks it.
+/// Mask a body by key: JSON or a Python dict `repr()` (also when cut off), else form-encoded
+/// pairs. Plain text is left alone; only `all` masks it.
 pub fn mask_body<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
-    let trimmed = s.trim_start();
+    mask_body_at(s, rule, 0)
+}
+
+/// String literals that hold a body are unwrapped this many times at most.
+const MAX_LITERAL_DEPTH: usize = 3;
+
+fn mask_body_at<'a>(s: &'a str, rule: &Rule, depth: usize) -> Cow<'a, str> {
+    // Some servers and Node's `buf.toString()` keep a byte order mark.
+    let trimmed = s.trim_start_matches('\u{feff}').trim_start();
     match trimmed.as_bytes().first() {
-        Some(b'{') | Some(b'[')
-            if trimmed.find(['"', '\'']).map(|i| trimmed.as_bytes()[i]) == Some(b'\'') =>
-        {
-            mask_quoted(s, rule, b'\'')
-        }
-        Some(b'{') | Some(b'[') => mask_json_tolerant(s, rule),
-        // Node stringifies a body it could not parse, e.g. JSON cut before scrubbing, into a
-        // JSON string literal: `"{\"password\":\"hun`. Unwrap it once and mask the content.
-        Some(b'"') if skip_json_whitespace(&trimmed[1..]).starts_with(['{', '[']) => {
+        // The `'` mode reads both quote styles, so it covers JSON and Python reprs alike.
+        Some(b'{') | Some(b'[') => mask_quoted(s, rule, b'\''),
+        // Node stringifies a body it could not parse, e.g. JSON cut before scrubbing or a form
+        // body, into a JSON string literal: `"{\"password\":\"hun`, possibly more than once.
+        // Unwrap it and mask the content.
+        Some(b'"') if depth < MAX_LITERAL_DEPTH && literal_may_hold_body(&trimmed[1..]) => {
             let inner = unescape_json_string(&trimmed[1..]);
-            match mask_json_tolerant(&inner, rule) {
-                Cow::Borrowed(_) => Cow::Borrowed(s),
-                Cow::Owned(masked) => {
-                    Cow::Owned(serde_json::to_string(&masked).unwrap_or_else(|_| MASKED.into()))
-                }
-            }
-        }
-        // Node stringifies form-encoded bodies the same way: `"email=jane&password=hunter2"`.
-        Some(b'"') if looks_form_encoded(trimmed) => {
-            let inner = unescape_json_string(&trimmed[1..]);
-            if !looks_form_encoded(&inner) {
-                return Cow::Borrowed(s);
-            }
-            match mask_pairs(&inner, rule) {
+            match mask_body_at(&inner, rule, depth + 1) {
                 Cow::Borrowed(_) => Cow::Borrowed(s),
                 Cow::Owned(masked) => {
                     Cow::Owned(serde_json::to_string(&masked).unwrap_or_else(|_| MASKED.into()))
@@ -557,8 +699,27 @@ pub fn mask_body<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
             }
         }
         Some(b'"') => Cow::Borrowed(s),
-        _ if looks_form_encoded(s) => mask_pairs(s, rule),
+        _ if looks_form_encoded(s) => mask_form(s, rule),
         _ => Cow::Borrowed(s),
+    }
+}
+
+/// Whether the escaped content of a JSON string literal can hold a body worth unwrapping:
+/// JSON, another literal (`\"{…`), or form pairs.
+fn literal_may_hold_body(escaped: &str) -> bool {
+    let t = skip_json_whitespace(escaped);
+    t.starts_with(['{', '[', '\\']) || looks_form_encoded(t)
+}
+
+/// Mask form pairs; trailing whitespace such as a final newline is kept.
+fn mask_form<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
+    let pairs = s.trim_end();
+    match mask_pairs(pairs, rule) {
+        Cow::Borrowed(_) => Cow::Borrowed(s),
+        Cow::Owned(mut masked) => {
+            masked.push_str(&s[pairs.len()..]);
+            Cow::Owned(masked)
+        }
     }
 }
 
@@ -577,8 +738,15 @@ fn skip_json_whitespace(mut s: &str) -> &str {
     }
 }
 
+/// `name=value` pairs: the first name is not empty and holds no whitespace or structure, so
+/// `user=john doe&password=x` counts and `INFO password=x` (plain text) does not.
 fn looks_form_encoded(s: &str) -> bool {
-    s.contains('=') && !s.bytes().any(|b| b.is_ascii_whitespace())
+    match s.find('=') {
+        Some(eq) if eq > 0 => !s[..eq]
+            .bytes()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, b'{' | b'[' | b'"' | b'\'')),
+        _ => false,
+    }
 }
 
 /// Content of a JSON string literal without its opening quote, up to the closing quote or the
@@ -857,8 +1025,22 @@ fn value_end(b: &[u8], start: usize, q: u8) -> usize {
             b.len()
         }
         _ => {
+            // A Python repr value can be `b'a,b'`, `('u', 'p')` or `SecretStr('…')`: skip its
+            // strings and parentheses before looking for the delimiter.
+            let repr = q == b'\'';
+            let mut parens = 0usize;
             let mut i = start;
-            while i < b.len() && !matches!(b[i], b',' | b'}' | b']') {
+            while i < b.len() {
+                match b[i] {
+                    c if repr && opens_string(c, q) => match string_end(b, i) {
+                        Some(e) => i = e,
+                        None => return b.len(),
+                    },
+                    b'(' if repr => parens += 1,
+                    b')' if repr && parens > 0 => parens -= 1,
+                    b',' | b'}' | b']' if parens == 0 => break,
+                    _ => {}
+                }
                 i += 1;
             }
             // Keep whitespace before the delimiter out of the masked range.
@@ -1167,7 +1349,7 @@ mod tests {
         let rule = &r.query_params;
         assert_eq!(
             mask_str("https://u:p@h/a?token=t&x=1#f", rule, Shape::Url),
-            "https://u:p@h/a?token=****&x=1#f"
+            "https://u:****@h/a?token=****&x=1#f"
         );
         assert_eq!(mask_str("https://h/a", rule, Shape::Url), "https://h/a");
         assert_eq!(
@@ -1296,6 +1478,167 @@ mod tests {
         assert_eq!(inner, "{\"a\":\"\u{1F600} \u{e9}\",\"password\":\"****\"}");
         // A lone high surrogate is kept as written.
         assert_eq!(unescape_json_string(r"\ud83dx"), "\\ud83dx");
+    }
+
+    /// Inputs found by probing the masking (round 1). Each one leaked or corrupted data.
+    #[test]
+    fn probed_connection_strings() {
+        let masked = |vars: &[(&str, &str)], value: &str| {
+            let mut attrs = vec![kv("db.connection_string", value)];
+            mask_attributes(&mut attrs, &rules(vars), 0);
+            get(&attrs, "db.connection_string").to_string()
+        };
+        let cases = [
+            // An `@` in a pair value or a query is not the end of the userinfo.
+            (
+                "jdbc:sqlserver://db.database.windows.net:1433;databaseName=o;user=app@srv;password=S3CR3T;encrypt=true",
+                "jdbc:sqlserver://db.database.windows.net:1433;databaseName=o;user=app@srv;password=****;encrypt=true",
+            ),
+            ("postgres://db:5432/o?x@y", "postgres://db:5432/o?x@y"),
+            ("postgres://app:S3CR3T@db/o#a@b", "postgres://app:****@db/o#a@b"),
+            // One userinfo per host.
+            (
+                "kafka://u:S3CR3T@b1:9092,u:S3CR3T2@b2:9092",
+                "kafka://u:****@b1:9092,u:****@b2:9092",
+            ),
+            // A `://` inside a value is not a scheme.
+            (
+                "Server=db;Password=S3CR3T;Url=http://x/y",
+                "Server=db;Password=****;Url=http://x/y",
+            ),
+            (
+                "host=db password=S3CR3T sslrootcert=file:///a/b",
+                "host=db password=**** sslrootcert=file:///a/b",
+            ),
+            // Spaces around `=`.
+            (
+                "Server=db;User Id=app;Password = S3CR3T;",
+                "Server=db;User Id=app;Password = ****;",
+            ),
+            ("host=db password = S3CR3T dbname=o", "host=db password = **** dbname=o"),
+            // Quoted values that hold the separator.
+            (
+                "jdbc:sqlserver://db;password={SE;C};user=a",
+                "jdbc:sqlserver://db;password=****;user=a",
+            ),
+            ("Server=db;Password=\"SE;C\";", "Server=db;Password=****;"),
+            (r"host=db password='SE\'C' dbname=o", "host=db password=**** dbname=o"),
+            // ADO.NET keeps spaces in values.
+            ("Server=db;Password=a b;", "Server=db;Password=****;"),
+            // An empty password stays empty.
+            ("postgres://app:@db/o", "postgres://app:@db/o"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(masked(&[], input), expected, "{input}");
+        }
+        // `all` keeps where the database is and who connects, for every format.
+        let all = [("DASH0_MASK_QUERY_PARAMS", "all")];
+        assert_eq!(
+            masked(
+                &all,
+                "Server=db;Database=o;User Id=app;Password=S3CR3T;Encrypt=true;"
+            ),
+            "Server=db;Database=o;User Id=app;Password=****;Encrypt=****;"
+        );
+        assert_eq!(
+            masked(
+                &all,
+                "host=db port=5432 dbname=o user=app password = S3CR3T"
+            ),
+            "host=db port=5432 dbname=o user=app password = ****"
+        );
+    }
+
+    #[test]
+    fn probed_urls_and_location_headers() {
+        let r = rules(&[]);
+        let rule = &r.query_params;
+        // Passwords in URL userinfo, also with `all`.
+        assert_eq!(
+            mask_str("https://u:S3CR3T@h/p?a=1", rule, Shape::Url),
+            "https://u:****@h/p?a=1"
+        );
+        let all = rules(&[("DASH0_MASK_QUERY_PARAMS", "all")]);
+        assert_eq!(
+            mask_str("https://u:S3CR3T@h/p?a=1", &all.query_params, Shape::Url),
+            "https://u:****@h/p?****"
+        );
+        // Location in a mixed-quote repr, as an array, and twice.
+        let headers = [
+            (
+                r#"{'Location': "https://app/cb?access_token=S3CR3T&x='y'"}"#,
+                r#"{'Location': "https://app/cb?access_token=****&x='y'"}"#,
+            ),
+            (
+                r#"{"location":["https://app/cb?access_token=S3CR3T","/b?token=S3CR3T"]}"#,
+                r#"{"location":["https://app/cb?access_token=****","/b?token=****"]}"#,
+            ),
+            (
+                r#"{"location":"/a?token=S3CR3T","x":"it's","Location":"/b?token=S3CR3T"}"#,
+                r#"{"location":"/a?token=****","x":"it's","Location":"/b?token=****"}"#,
+            ),
+        ];
+        for (input, expected) in headers {
+            assert_eq!(mask_location_in_map(input, rule), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn probed_bodies() {
+        let r = rules(&[]);
+        let rule = &r.request_body;
+        let cases = [
+            // Form bodies with a final newline or spaces in values.
+            ("a=1&password=S3CR3T\n", "a=1&password=****\n"),
+            (
+                "user=john doe&password=S3CR3T",
+                "user=john doe&password=****",
+            ),
+            (r#""a=1&password=S3CR3T\n""#, r#""a=1&password=****\n""#),
+            // Plain text that holds a pair is still plain text.
+            ("INFO password=S3CR3T", "INFO password=S3CR3T"),
+            // A byte order mark before JSON.
+            (
+                "\u{feff}{\"password\":\"S3CR3T\"}",
+                "\u{feff}{\"password\":\"****\"}",
+            ),
+            // Python repr values that hold delimiters.
+            (
+                "{'password': b'S3CR,3T', 'a': 1}",
+                "{'password': '****', 'a': 1}",
+            ),
+            (
+                "{'password': b'S3CR}3T', 'a': 1}",
+                "{'password': '****', 'a': 1}",
+            ),
+            (
+                "{'password': ('u', 'S3CR3T'), 'a': 1}",
+                "{'password': '****', 'a': 1}",
+            ),
+            ("{'password': SecretStr('S3CR,3T')}", "{'password': '****'}"),
+            // A repr whose first string uses `"`.
+            (
+                r#"{"it's": 1, 'password': 'S3CR3T'}"#,
+                r#"{"it's": 1, 'password': '****'}"#,
+            ),
+            // Double-encoded JSON, and a literal holding a repr.
+            (
+                r#""\"{\\\"password\\\":\\\"S3CR3T\\\"}\"""#,
+                r#""\"{\\\"password\\\":\\\"****\\\"}\"""#,
+            ),
+            (r#""{'password': 'S3CR3T'}""#, r#""{'password': '****'}""#),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(mask_body(input, rule), expected, "{input}");
+        }
+        // The same form body on the dash0_payload log path.
+        assert_eq!(
+            mask_payload_log_body(
+                r#"{"name":"dash0_payload","type":"http_request_body","message":"a=1&password=S3CR3T\n"}"#,
+                rule
+            ),
+            r#"{"name":"dash0_payload","type":"http_request_body","message":"a=1&password=****\n"}"#
+        );
     }
 
     #[test]
