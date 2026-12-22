@@ -31,6 +31,9 @@ const EMAIL: &str = r#"[".*email.*"]"#;
 const DEFAULTS_PLUS_EMAIL: &str = r#"[".*pass.*",".*key.*",".*secret.*",".*credential.*",".*passphrase.*",".*token.*",".*signature.*",".*authorization.*",".*email.*"]"#;
 
 /// The value of `key` after the extension masked it, with `extra` attributes on the span.
+/// `DASH0_MASK_*` variables, or sibling attributes, as name/value pairs.
+type Vars<'a> = &'a [(&'a str, &'a str)];
+
 fn out_with(vars: &[(&str, &str)], key: &str, value: &str, extra: &[(&str, &str)]) -> String {
     let mut attrs = vec![kv(key, value)];
     attrs.extend(extra.iter().map(|(k, v)| kv(k, v)));
@@ -488,7 +491,7 @@ fn docs_payloads_that_stay_unmasked() {
     .iter()
     .map(|v| (*v, "all"))
     .collect();
-    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+    let cases: &[(&str, &str, Vars)] = &[
         // Node pg
         (
             "db.postgresql.values",
@@ -544,7 +547,7 @@ fn docs_payloads_the_extension_masks_in_every_runtime() {
 /// this test. Run `cargo test docs_extension_section_examples -- --nocapture` to print them.
 #[test]
 fn docs_extension_section_examples() {
-    let examples: &[(&str, &str, &[(&str, &str)], &str)] = &[
+    let examples: &[(&str, &str, Vars, &str)] = &[
         (
             "`url.full`, default patterns",
             "url.full",

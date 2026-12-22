@@ -22,10 +22,10 @@ use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
 
 // `payload_masking` reaches `masking` as `super::masking`, so both sit at the crate root.
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../../src/otlp/masking.rs"]
 mod masking;
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../../src/otlp/payload_masking.rs"]
 mod payload_masking;
 use payload_masking::{self as pm, PayloadRules, Shape};
@@ -325,7 +325,7 @@ fn bench_logs(c: &mut Criterion) {
     let rules = defaults();
     let record = |i: usize| LogRecord {
         body: Some(AnyValue {
-            value: Some(Value::StringValue(if i % 2 == 0 {
+            value: Some(Value::StringValue(if i.is_multiple_of(2) {
                 format!(r#"{{"level":"info","msg":"order {i} placed","userId":"u-{i}"}}"#)
             } else {
                 format!("order {i} placed for jane@example.com")

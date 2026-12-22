@@ -276,7 +276,7 @@ fn string_attr<'a>(attrs: &'a [KeyValue], key: &str) -> Option<&'a str> {
         })
 }
 
-fn db_system<'a>(attrs: &'a [KeyValue]) -> Option<&'a str> {
+fn db_system(attrs: &[KeyValue]) -> Option<&str> {
     string_attr(attrs, "db.system").or_else(|| string_attr(attrs, "db.system.name"))
 }
 
@@ -354,7 +354,7 @@ fn mask_location_in_map<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
             i += 1;
             continue;
         }
-        let Some(key_end) = string_end(b, i, q) else {
+        let Some(key_end) = string_end(b, i) else {
             break;
         };
         let key = &s[i + 1..key_end];
@@ -367,7 +367,7 @@ fn mask_location_in_map<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
             continue;
         }
         let v = s.len() - value.len();
-        let v_end = string_end(b, v, q).unwrap_or(b.len());
+        let v_end = string_end(b, v).unwrap_or(b.len());
         return match mask_str(&s[v + 1..v_end], rule, Shape::Url) {
             Cow::Borrowed(_) => Cow::Borrowed(s),
             Cow::Owned(url) => Cow::Owned(format!("{}{}{}", &s[..=v], url, &s[v_end..])),
@@ -720,10 +720,14 @@ pub fn mask_json_tolerant<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     mask_quoted(s, rule, b'"')
 }
 
+/// Whether `c` opens a string: `"` for JSON (`q` is `"`); `'` or `"` for the Python `repr()`
+/// of a dict (`q` is `'`), which quotes a string holding `'` with `"`: `{'a': "it's"}`.
+fn opens_string(c: u8, q: u8) -> bool {
+    c == q || (q == b'\'' && c == b'"')
+}
+
 /// The scanner behind `mask_json_tolerant`, with `q` as the string quote: `"` for JSON, `'` for
 /// the Python `repr()` of a dict, which is how the Python distro writes `requests` headers.
-/// shortcut: a repr string quoted with the other quote (`"it's"`) can hide later keys; parse
-/// both quote styles if that shows up in practice.
 fn mask_quoted<'a>(s: &'a str, rule: &Rule, q: u8) -> Cow<'a, str> {
     let b = s.as_bytes();
     let mut out: Option<String> = None;
@@ -734,12 +738,12 @@ fn mask_quoted<'a>(s: &'a str, rule: &Rule, q: u8) -> Cow<'a, str> {
     let mut seen_len = 0;
     let mut i = 0;
     while i < b.len() {
-        if b[i] != q {
+        if !opens_string(b[i], q) {
             i += 1;
             continue;
         }
         let str_start = i;
-        let str_end = match string_end(b, i, q) {
+        let str_end = match string_end(b, i) {
             Some(e) => e, // index of the closing quote
             None => break,
         };
@@ -753,7 +757,7 @@ fn mask_quoted<'a>(s: &'a str, rule: &Rule, q: u8) -> Cow<'a, str> {
             continue;
         }
         let raw_key = &s[str_start + 1..str_end];
-        let key: Cow<str> = if q == b'"' && raw_key.contains('\\') {
+        let key: Cow<str> = if b[str_start] == b'"' && raw_key.contains('\\') {
             serde_json::from_str::<String>(&s[str_start..=str_end])
                 .map(Cow::Owned)
                 .unwrap_or(Cow::Borrowed(raw_key))
@@ -781,7 +785,11 @@ fn mask_quoted<'a>(s: &'a str, rule: &Rule, q: u8) -> Cow<'a, str> {
             v += 1;
         }
         let v_end = value_end(b, v, q);
-        let quote = q as char;
+        // Keep the value's own quote; a non-string value takes the key's.
+        let quote = match b.get(v) {
+            Some(&c) if opens_string(c, q) => c as char,
+            _ => b[str_start] as char,
+        };
         if s[v..v_end]
             .strip_prefix(quote)
             .and_then(|r| r.strip_suffix(quote))
@@ -807,8 +815,10 @@ fn mask_quoted<'a>(s: &'a str, rule: &Rule, q: u8) -> Cow<'a, str> {
     }
 }
 
-/// Index of the quote that closes the string opening at `start`, or `None` if cut off.
-fn string_end(b: &[u8], start: usize, q: u8) -> Option<usize> {
+/// Index of the quote that closes the string opening at `start` (with the quote found there), or
+/// `None` if cut off.
+fn string_end(b: &[u8], start: usize) -> Option<usize> {
+    let q = b[start];
     let mut i = start + 1;
     while i < b.len() {
         match b[i] {
@@ -823,13 +833,13 @@ fn string_end(b: &[u8], start: usize, q: u8) -> Option<usize> {
 /// End (exclusive) of the JSON value starting at `start`; the input length if cut off.
 fn value_end(b: &[u8], start: usize, q: u8) -> usize {
     match b.get(start) {
-        Some(&c) if c == q => string_end(b, start, q).map_or(b.len(), |e| e + 1),
+        Some(&c) if opens_string(c, q) => string_end(b, start).map_or(b.len(), |e| e + 1),
         Some(b'{') | Some(b'[') => {
             let mut depth = 0usize;
             let mut i = start;
             while i < b.len() {
                 match b[i] {
-                    c if c == q => match string_end(b, i, q) {
+                    c if opens_string(c, q) => match string_end(b, i) {
                         Some(e) => i = e,
                         None => return b.len(),
                     },
@@ -863,17 +873,20 @@ fn value_end(b: &[u8], start: usize, q: u8) -> usize {
 /// Mask the `message` of a `dash0_payload` log body rendered by `build_payload_body`
 /// (`{"message":…,"name":"dash0_payload","type":…}`), leaving the wrapper keys alone.
 pub fn mask_payload_log_body<'a>(body: &'a str, rule: &Rule) -> Cow<'a, str> {
-    const PREFIX: &str = "{\"message\":";
-    let Some(rest) = body.strip_prefix(PREFIX) else {
+    let Some((start, end)) = top_level_value(body, "message") else {
         return Cow::Borrowed(body);
     };
-    let end = value_end(rest.as_bytes(), 0, b'"');
-    let message = &rest[..end];
+    let message = &body[start..end];
     let masked = if matches!(rule, Rule::All) {
         Cow::Owned(format!("\"{}\"", MASKED))
-    } else if message.starts_with('"') {
-        // A body that was not valid JSON is stored as a string; mask its content.
-        let inner = unescape_json_string(&message[1..]);
+    } else if let Some(escaped) = message.strip_prefix('"') {
+        // A body that was not valid JSON is stored as a string; mask its content. Only JSON
+        // and form bodies can match, and escaping keeps `{`, `[` and `=`: skip the copy
+        // for plain text.
+        if !escaped.contains(['{', '[', '=']) {
+            return Cow::Borrowed(body);
+        }
+        let inner = unescape_json_string(escaped);
         match mask_body(&inner, rule) {
             Cow::Borrowed(_) => Cow::Borrowed(message),
             Cow::Owned(m) => Cow::Owned(serde_json::to_string(&m).unwrap_or_default()),
@@ -883,7 +896,46 @@ pub fn mask_payload_log_body<'a>(body: &'a str, rule: &Rule) -> Cow<'a, str> {
     };
     match masked {
         Cow::Borrowed(_) => Cow::Borrowed(body),
-        Cow::Owned(m) => Cow::Owned(format!("{}{}{}", PREFIX, m, &rest[end..])),
+        Cow::Owned(m) => Cow::Owned(format!("{}{}{}", &body[..start], m, &body[end..])),
+    }
+}
+
+/// Byte range of the value of `key` among the top-level keys of the JSON object `s`. Does not
+/// depend on key order, so a `message` object that holds its own `message` key is not taken.
+fn top_level_value(s: &str, key: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = skip_ws(0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(i);
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let key_end = string_end(b, i)?;
+        let this = &s[i + 1..key_end];
+        i = skip_ws(key_end + 1);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        let v = skip_ws(i + 1);
+        let v_end = value_end(b, v, b'"');
+        if this == key {
+            return Some((v, v_end));
+        }
+        i = skip_ws(v_end);
+        if b.get(i) != Some(&b',') {
+            return None;
+        }
+        i += 1;
     }
 }
 
@@ -916,14 +968,6 @@ pub fn mask_resource_logs(resource_logs: &mut [ResourceLogs], rules: &PayloadRul
         }
     }
 }
-
-#[cfg(test)]
-#[path = "payload_masking_inventory_tests.rs"]
-mod inventory_tests;
-
-#[cfg(test)]
-#[path = "payload_masking_docs_tests.rs"]
-mod docs_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1558,6 +1602,40 @@ mod tests {
     }
 
     #[test]
+    fn python_reprs_with_both_quote_styles() {
+        let r = rules(&[]);
+        assert_eq!(
+            mask_body(
+                r#"{'a': "it's", 'password': 'S3CR3T', "o'k": 1, 'token': "x'y"}"#,
+                &r.request_headers
+            ),
+            r#"{'a': "it's", 'password': '****', "o'k": 1, 'token': "****"}"#
+        );
+    }
+
+    #[test]
+    fn payload_log_message_is_found_in_any_key_order() {
+        let r = rules(&[]);
+        let rule = &r.request_body;
+        assert_eq!(
+            mask_payload_log_body(
+                r#"{"name":"dash0_payload","type":"http_request_body","message":{"message":"m","password":"S3CR3T"}}"#,
+                rule
+            ),
+            r#"{"name":"dash0_payload","type":"http_request_body","message":{"message":"m","password":"****"}}"#
+        );
+        // A `message` key inside another top-level value is not the message.
+        let body = r#"{"name":{"message":{"password":"S3CR3T"}},"type":"t"}"#;
+        assert_eq!(mask_payload_log_body(body, rule), body);
+        // Plain text can't match: returned as is.
+        let text = r#"{"message":"login failed: password S3CR3T","name":"dash0_payload"}"#;
+        assert!(matches!(
+            mask_payload_log_body(text, rule),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
     fn payload_log_bodies_mask_only_the_message() {
         let r = rules(&[("DASH0_MASK_REQUEST_BODY", r#"[".*name.*", ".*password.*"]"#)]);
         let body = r#"{"message":{"username":"bob","password":"p"},"name":"dash0_payload","type":"http_request_body"}"#;
@@ -1576,3 +1654,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "payload_masking_inventory_tests.rs"]
+mod inventory_tests;
+
+#[cfg(test)]
+#[path = "payload_masking_docs_tests.rs"]
+mod docs_tests;
