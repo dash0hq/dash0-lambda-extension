@@ -197,3 +197,15 @@ Results on an 8-vCPU orb, 2026-12-09:
 | 40 MB paced at 160 MB/s | unchanged | all | 99.4 % |
 
 The extension spent about 11 ms of CPU per MB of logs, and its peak RSS reached 27–41 MB at 40 MB paced and up to 91 MB for an unpaced 80 MB flood.
+
+## Masking micro-benchmark (Rust)
+
+`benchmarks/masking/` holds a criterion bench of the extension's payload masking (`DASH0_MASK_IN_EXTENSION`), run locally with no AWS:
+
+```bash
+cargo bench --bench masking
+# rewrite the shared fixtures the distro comparisons use
+MASKING_FIXTURES_OUT=$PWD/benchmarks/masking/fixtures/masking-payloads.json cargo bench --bench masking
+```
+
+Results and the distro comparison: `docs/design/central-masking-analysis.md` and `docs/design/central-masking-distro-comparison.md`.

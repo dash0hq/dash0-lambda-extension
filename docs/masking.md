@@ -29,6 +29,7 @@ Masking of the Lambda event, the return value, environment variables and opt-in 
 - [Invalid values](#invalid-values)
 - [Payloads that are strings](#payloads-that-are-strings)
 - [Payloads that are not masked](#payloads-that-are-not-masked)
+- [Masking in the extension (experimental)](#masking-in-the-extension-experimental)
 
 ## How masking works
 
@@ -926,6 +927,8 @@ DASH0_MASK_REQUEST_BODY=all
 
 These attributes are captured without payload masking. None of the per-payload masking variables apply to them, not even `all`. You can opt in to `DASH0_MASK_SPAN_ATTRIBUTES` to replace an entire attribute value by matching its name, but it does not mask individual fields inside the value.
 
+With `DASH0_MASK_IN_EXTENSION=true`, the extension masks some of them, such as gRPC messages, MongoDB commands and the Python HTTP payloads. See [Masking in the extension](#masking-in-the-extension-experimental).
+
 **Node.js**
 
 | Payload | Attribute |
@@ -958,3 +961,101 @@ Without the opt-in `DASH0_MASK_SPAN_ATTRIBUTES` pass, nothing the auto-instrumen
 - JDBC results
 
 If these can contain sensitive data, turn off auto-instrumentation for the function with `DASH0_DISABLE_AUTO_INSTRUMENTATION=true`. The extension still masks the Lambda event, the return value and environment variables. In Python, you can also turn off single instrumentations with `DASH0_DISABLE_INSTRUMENTATION=<names>`, or only gRPC payloads with `DASH0_INSTRUMENT_GRPC_PAYLOADS=false`.
+
+## Masking in the extension (experimental)
+
+> **Node.js** ✅ · **Python** ✅ · **Java** ✅ — only with `DASH0_MASK_IN_EXTENSION=true`
+
+```bash
+DASH0_MASK_IN_EXTENSION=true
+```
+
+The extension applies the same variables to the span attributes and log records it exports, in every runtime. It masks after your function has responded, so it adds no latency to the response. The language distros keep masking too; a value they already masked stays `"****"`.
+
+Differences from the per-runtime behaviour above:
+
+- **Bodies cut off by the attribute length limit are masked.** A key whose value was cut is masked up to the cut.
+- **Form-encoded bodies are masked by field name**, not only by `all`. That includes the quoted form bodies the Node.js distro writes, such as `"email=jane&password=****"`, field names with brackets such as `user[password]=…`, and bodies with a final newline or with spaces in values between `&`-separated fields. Text whose first name holds a space, such as `INFO password=x`, and a single field followed by more text, such as `token=abc user=bob`, are plain text.
+- **Query strings in URLs are masked by parameter name** in `url.full`, `http.url`, `http.target` and `url.query`, and in the URL of a `Location` response header. The password in `https://user:password@host` counts as the key `password`. With `DASH0_MASK_QUERY_PARAMS=all`, the password and the query string are replaced and the rest of the URL kept.
+- **Credentials in connection strings are masked** in `db.connection_string` and `messaging.url`, with `DASH0_MASK_QUERY_PARAMS`. The password in `postgres://user:password@host` counts as the key `password`, so the defaults mask it. Pairs such as `Password=…;`, `password = '…'` or `?sslkey=…` are masked by name, also when the value is quoted. Host, port, database and user name are kept, also with `all`, in URL, JDBC, ADO.NET and libpq strings.
+- **Per-header attributes** such as `http.request.header.authorization` are masked by the header name.
+- **Key order and numbers are kept**; only the masked values change.
+- **A string that holds JSON is masked by key.** A Kafka or RabbitMQ message such as `"{\"email\":\"jane@example.com\"}"` becomes `"{\"email\":\"****\"}"` with `[".*email.*"]`. Plain text, such as an SQS `MessageBody` or a Redis command, is still only masked by a pattern for its key or by `all`.
+- **The attribute decides, not the runtime.** Payloads listed as [not masked](#payloads-that-are-not-masked) for one runtime are masked when they use the attributes in the [table](#where-each-payload-ends-up): for example Python `requests`, `httpx` and Django bodies and headers. The `requests` headers, which the Python distro writes as a Python dict (`{'x-api-key': '…'}`), are masked by key too. FastAPI writes its query string to `http.request.query_string`, which is masked by parameter name with `DASH0_MASK_QUERY_PARAMS`. gRPC messages (`rpc.request.payload`, `rpc.response.payload`, `rpc.grpc.*.payload`) follow `DASH0_MASK_REQUEST_BODY` and `DASH0_MASK_RESPONSE_BODY`. RabbitMQ messages sent from any runtime follow `DASH0_MASK_QUERY_PARAMS`.
+- **MongoDB commands** in `db.statement` or `db.query.text` (`mongodb` in Node.js, the Java MongoDB driver) are masked by key with `DASH0_MASK_REQUEST_BODY`, like a request body. With `all`, the whole command is replaced.
+- **`[]`** turns masking off for that payload type. **`all`** in `DASH0_MASK_RULES` applies to every payload type that has no variable of its own set.
+- **OTLP log records** sent to the extension are masked too: payload attributes as on spans, and map or JSON bodies by key with `DASH0_MASK_RULES`. `DASH0_MASK_RULES=all` is not applied to log bodies, because it would replace every log message; with `all`, log bodies are sent unmasked. To mask secrets in log bodies, set `DASH0_MASK_RULES` to a list of patterns.
+
+The Lambda event, the return value and environment variables are masked as before, whether this is set or not.
+
+These examples are generated by the `docs_extension_section_examples` test.
+
+`url.full`, default patterns:
+
+```diff
+-https://h/p?token=XQZSECRET&email=jane&page=1
++https://h/p?token=****&email=jane&page=1
+```
+
+`url.full`, `DASH0_MASK_QUERY_PARAMS=all`:
+
+```diff
+-https://h/p?token=XQZSECRET&email=jane&page=1
++https://h/p?****
+```
+
+`http.response.body` cut off by the attribute limit, default patterns:
+
+```diff
+-{"email":"jane","sessionToken":"XQZSECRET
++{"email":"jane","sessionToken":"****"
+```
+
+`http.request.body`, form-encoded, default patterns:
+
+```diff
+-email=jane&password=XQZSECRET&orderId=42
++email=jane&password=****&orderId=42
+```
+
+`http.request.header.authorization`, default patterns:
+
+```diff
+-Bearer XQZSECRET
++****
+```
+
+`http.request.body`, default patterns, key order and numbers kept:
+
+```diff
+-{"orderId":42,"total":1.50,"apiToken":"XQZSECRET","email":"jane"}
++{"orderId":42,"total":1.50,"apiToken":"****","email":"jane"}
+```
+
+`db.connection_string`, default patterns:
+
+```diff
+-postgres://app:XQZSECRET@db.internal:5432/orders?sslmode=require
++postgres://app:****@db.internal:5432/orders?sslmode=require
+```
+
+`http.response.headers` with a `Location` header, default patterns:
+
+```diff
+-{"content-type":"text/html","location":"https://app/cb?code=42&access_token=XQZSECRET"}
++{"content-type":"text/html","location":"https://app/cb?code=42&access_token=****"}
+```
+
+`http.request.query_string` (Python FastAPI), default patterns:
+
+```diff
+-"email=jane&api_token=XQZSECRET"
++"email=jane&api_token=****"
+```
+
+Still not masked with this setting: exception messages and stack traces, LLM prompts and completions, SQL statements and query parameters, `messaging.header.*`, URLs inside other values than the ones above, and function output to stdout.
+
+> [!WARNING]
+> **CloudWatch Logs are never masked**, with or without this setting. What your function writes to stdout or stderr goes to CloudWatch as written, and the extension forwards the same lines to Dash0 as log records, unmasked. Don't log secrets. The extension's own log lines contain no payload content at any `DASH0_EXTENSION_LOG_LEVEL`.
+>
+> `DASH0_DEBUG_SPANDUMP` makes the Node.js, Python and Java distros write every span to the file it names. The spans are written before they reach the extension, so they contain only what the distro masked. Today the distros still mask; if distro masking is ever turned off in favour of the extension, the dump contains the raw values. Use it only for debugging, and never point it at `/dev/stdout`.
