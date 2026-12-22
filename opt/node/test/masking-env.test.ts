@@ -15,6 +15,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
 import { BasicTracerProvider, Span } from '@opentelemetry/sdk-trace-base';
 
@@ -120,11 +121,11 @@ const span = (attributes: Record<string, string> = {}): Span =>
  * Applies the mapped environment, loads the distro in a fresh module registry so
  * node-core builds its scrubbers from that environment, and captures every attribute.
  */
-const captureWith = (input: Record<string, string>, responseBody: unknown = fixtures.responseBody): Captured =>
-  captureWithEnv(mapMaskingEnv(input), responseBody);
+const captureWith = (input: Record<string, string>, f: typeof fixtures = fixtures): Captured =>
+  captureWithEnv(mapMaskingEnv(input), f);
 
 /** Like `captureWith`, but with exactly the given masking environment, without `map_masking_env`. */
-const captureWithEnv = (mapped: Record<string, string>, responseBody: unknown = fixtures.responseBody): Captured => {
+const captureWithEnv = (mapped: Record<string, string>, f: typeof fixtures = fixtures): Captured => {
   const saved = { ...process.env };
   for (const key of Object.keys(process.env)) if (MASKING_ENV.test(key)) delete process.env[key];
   Object.assign(process.env, mapped);
@@ -139,21 +140,21 @@ const captureWithEnv = (mapped: Record<string, string>, responseBody: unknown = 
       const res: any = {
         end: () => undefined,
         send: () => undefined,
-        getHeaders: () => fixtures.responseHeaders,
+        getHeaders: () => f.responseHeaders,
       };
       ExpressHooks.requestHook(httpSpan, {
-        req: { query: fixtures.query, headers: fixtures.requestHeaders, body: fixtures.requestBody },
+        req: { query: f.query, headers: f.requestHeaders, body: f.requestBody },
         res,
       });
-      res.send(JSON.stringify(responseBody));
+      res.send(JSON.stringify(f.responseBody));
       res.end();
 
       const sqsAttributes = { 'rpc.service': 'SQS', 'messaging.destination.name': 'orders' };
       const publishSpan = span({ ...sqsAttributes, 'rpc.method': 'SendMessage' });
-      preRequestHook(publishSpan, { request: { commandInput: fixtures.sqsPublish } });
+      preRequestHook(publishSpan, { request: { commandInput: f.sqsPublish } });
       const consumeSpan = span({ ...sqsAttributes, 'rpc.method': 'ReceiveMessage' });
       responseHook(consumeSpan, {
-        response: { request: { commandInput: {} }, requestId: 'r', data: fixtures.sqsConsume },
+        response: { request: { commandInput: {} }, requestId: 'r', data: f.sqsConsume },
         moduleVersion: 'x',
       });
 
@@ -170,7 +171,7 @@ const captureWithEnv = (mapped: Record<string, string>, responseBody: unknown = 
           request,
           response: { headers: [Buffer.from('content-type'), Buffer.from('application/graphql-response+json')] },
         });
-        request[onData](Buffer.from(JSON.stringify(responseBody)));
+        request[onData](Buffer.from(JSON.stringify(f.responseBody)));
         request[onComplete]();
       } finally {
         undici.disable();
@@ -264,7 +265,7 @@ describe('DASH0_MASK_* env vars → Node distro masking', () => {
     test('mask the same keys in the fetch response body when no masking variable is set at all', () => {
       // Without map_masking_env no LUMIGO_* variable is set, so the fetch masker uses its own
       // copy of the defaults (opt/test/shared.test.sh checks that copy against the others).
-      const unmapped = captureWithEnv({}, { password: 'r-pw', sessionCookie: 'session=abc', orderId: '42' });
+      const unmapped = captureWithEnv({}, { ...fixtures, responseBody: { password: 'r-pw', sessionCookie: 'session=abc', orderId: '42' } } as any);
       expectMasked(unmapped, ['fetch.response.body'], 'password');
       expectMasked(unmapped, ['fetch.response.body'], 'sessionCookie');
       expectClear(unmapped, ['fetch.response.body'], 'orderId');
@@ -385,9 +386,74 @@ describe('DASH0_MASK_* env vars → Node distro masking', () => {
       body: null, legacy: 'null', fetch: '"****"',
     },
   ])('documents the fetch/legacy masking difference: $name', ({ input, body, legacy, fetch }) => {
-    const captured = captureWith(input, body);
+    const captured = captureWith(input, { ...fixtures, responseBody: body } as any);
     expect(captured['http.response.body']).toBe(legacy);
     expect(captured['fetch.response.body']).toBe(fetch);
+  });
+
+  describe('DASH0_MASK_IN_EXTENSION=true (the extension masks instead)', () => {
+    test('masks nothing in the distro with the default rules', () => {
+      const captured = captureWith({ DASH0_MASK_IN_EXTENSION: 'true' });
+      expectClear(captured, ALL_ATTRIBUTES, 'password');
+      expectClear(captured, ['http.request.body'], 'apiToken');
+      expectClear(captured, ['http.request.headers'], 'authorization');
+    });
+
+    test('ignores DASH0_MASK_* and LUMIGO_* rules, which only the extension applies', () => {
+      const captured = captureWith({
+        DASH0_MASK_IN_EXTENSION: 'true',
+        DASH0_MASK_RULES: '[".*email.*"]',
+        DASH0_MASK_REQUEST_BODY: 'all',
+        LUMIGO_SECRET_MASKING_REGEX_HTTP_RESPONSE_BODIES: '[".*email.*"]',
+      });
+      expectClear(captured, ALL_ATTRIBUTES, 'email');
+      expectClear(captured, ALL_ATTRIBUTES, 'password');
+    });
+
+    // tests/masking_e2e.rs sends these exact captures through the extension and checks it masks
+    // them. Regenerate with UPDATE_FIXTURES=1 when the distro's capture changes.
+    test('captures what tests/testdata/distro_captured_node.json holds', () => {
+      const secret = 'XQZ-E2E-SECRET';
+      // A JSON message body is a string to both maskers, so the secret goes in an attribute.
+      const message = 'order 42 for jane';
+      const attributes = {
+        email: { DataType: 'String', StringValue: 'jane' },
+        password: { DataType: 'String', StringValue: secret },
+      };
+      const captured = captureWith(
+        { DASH0_MASK_IN_EXTENSION: 'true' },
+        {
+          query: { email: 'jane', password: secret, orderId: '42' },
+          requestHeaders: { 'content-type': 'application/json', 'x-email': 'jane', authorization: `Bearer ${secret}` },
+          requestBody: { email: 'jane', apiToken: secret, orderId: 42 },
+          responseHeaders: { 'content-type': 'application/json', 'x-email': 'jane', 'x-api-key': secret },
+          responseBody: { email: 'jane', sessionToken: secret },
+          sqsPublish: { QueueUrl: 'https://sqs.eu-west-1.amazonaws.com/123456789012/orders', MessageBody: message, MessageAttributes: attributes },
+          sqsConsume: { Messages: [{ MessageId: 'm1', Body: message, MessageAttributes: attributes }] },
+        } as any
+      );
+      const file = path.join(REPO_ROOT, 'tests', 'testdata', 'distro_captured_node.json');
+      if (process.env.UPDATE_FIXTURES) fs.writeFileSync(file, JSON.stringify(captured, null, 2) + '\n');
+      expect(captured).toEqual(JSON.parse(fs.readFileSync(file, 'utf8')));
+      for (const value of Object.values(captured)) expect(value).toContain(secret);
+    });
+
+    test('still cuts bodies to the attribute limit as valid JSON', () => {
+      const saved = { ...process.env };
+      Object.assign(process.env, mapMaskingEnv({ DASH0_MASK_IN_EXTENSION: 'true' }));
+      try {
+        jest.isolateModules(() => {
+          const { scrubHttpPayload } = require('../distro/src/tools/payloads');
+          const { ScrubContext } = require('@lumigo/node-core');
+          const body = { password: 'b-pw', items: Array.from({ length: 200 }, (_, i) => ({ id: i })) };
+          const cut = scrubHttpPayload(body, 'application/json', ScrubContext.HTTP_REQUEST_BODY, 200);
+          expect(cut.length).toBeLessThan(JSON.stringify(body).length);
+          expect(JSON.parse(cut).password).toBe('b-pw');
+        });
+      } finally {
+        process.env = saved;
+      }
+    });
   });
 
   describe('legacy LUMIGO_* variables', () => {
