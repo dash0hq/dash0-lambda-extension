@@ -78,6 +78,8 @@ async fn main() {
     config::endpoints::latch_runtime_env();
 
     init_masking_rules();
+    // Compile the DASH0_MASK_IN_EXTENSION rules now, not on the first export under its lock.
+    crate::otlp::payload_masking::rules();
     route::init();
 
     let addr: SocketAddr = match config::endpoints::dash0_api().parse() {

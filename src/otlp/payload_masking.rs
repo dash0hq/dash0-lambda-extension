@@ -30,11 +30,21 @@ impl Rule {
     /// `None` when every pattern of a non-empty list is invalid, so the caller falls back to
     /// the next variable instead of masking nothing. `[]` masks nothing.
     fn from_patterns<S: AsRef<str>>(patterns: &[S]) -> Option<Rule> {
-        // Invalid patterns are skipped one by one, as in `masking::patterns_to_rules`. The
-        // distros accept JS/Python syntax (look-around, backreferences) that `regex` rejects.
-        let valid: Vec<String> = patterns
+        let wrapped: Vec<String> = patterns
             .iter()
             .map(|p| format!("(?:{})", p.as_ref()))
+            .collect();
+        if wrapped.is_empty() {
+            return Some(Rule::Keys(None));
+        }
+        // Usually every pattern is valid: compile the alternation once.
+        if let Ok(re) = Regex::new(&format!("(?i){}", wrapped.join("|"))) {
+            return Some(Rule::Keys(Some(re)));
+        }
+        // Invalid patterns are skipped one by one, as in `masking::patterns_to_rules`. The
+        // distros accept JS/Python syntax (look-around, backreferences) that `regex` rejects.
+        let valid: Vec<String> = wrapped
+            .into_iter()
             .filter(|p| match Regex::new(&format!("(?i){p}")) {
                 Ok(_) => true,
                 Err(e) => {
@@ -44,7 +54,7 @@ impl Rule {
             })
             .collect();
         if valid.is_empty() {
-            return patterns.is_empty().then_some(Rule::Keys(None));
+            return None;
         }
         // Patterns valid one by one can still fail joined, e.g. a repeated group name or the
         // size limit. Fall back to the next variable rather than panic.
@@ -366,6 +376,23 @@ fn mask_location_in_map<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     Cow::Borrowed(s)
 }
 
+/// Index of the `@` that ends `user:password@` in `rest` (the text after `://`), if any.
+/// Passwords are often written unencoded, so `/`, `?`, `#`, `;` and `@` can occur in them: take
+/// the last `@` before any whitespace whose prefix has a `:` and doesn't look like a query
+/// (`&`, or `=` after a `?`), so an `@` in a query value such as `?email=a@b` isn't taken.
+fn userinfo_end(rest: &str) -> Option<usize> {
+    let region = &rest[..rest
+        .bytes()
+        .position(|c| c.is_ascii_whitespace())
+        .unwrap_or(rest.len())];
+    region.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
+        let prefix = &region[..at];
+        let in_query =
+            prefix.contains('&') || prefix.find('?').is_some_and(|q| prefix[q..].contains('='));
+        prefix.contains(':') && !in_query
+    })
+}
+
 /// Mask a connection string: see [`Shape::Connection`]. Scheme, host, port, path and the
 /// user name are kept. With `all`, the password and every pair value are replaced.
 pub fn mask_connection_string<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
@@ -374,15 +401,20 @@ pub fn mask_connection_string<'a>(s: &'a str, rule: &Rule) -> Cow<'a, str> {
     let mut pairs_from = 0;
     if let Some(scheme) = s.find("://") {
         let a = scheme + 3;
-        let authority_end = s[a..].find(['/', '?', '#', ';']).map_or(s.len(), |i| a + i);
-        if let Some(at) = s[a..authority_end].rfind('@') {
-            if let Some(colon) = s[a..a + at].find(':') {
-                if rule.matches("password") {
-                    ranges.push((a + colon + 1, a + at));
+        let host = match userinfo_end(&s[a..]) {
+            Some(at) => {
+                if let Some(colon) = s[a..a + at].find(':') {
+                    if rule.matches("password") {
+                        ranges.push((a + colon + 1, a + at));
+                    }
                 }
+                a + at + 1
             }
-        }
-        pairs_from = authority_end;
+            None => a,
+        };
+        pairs_from = s[host..]
+            .find(['/', '?', '#', ';'])
+            .map_or(s.len(), |i| host + i);
     }
     let is_sep = |c: u8| matches!(c, b'?' | b'&' | b';' | b'#') || c.is_ascii_whitespace();
     let mut i = pairs_from;
@@ -447,6 +479,8 @@ fn mask_any_value(value: &mut AnyValue, rule: &Rule, shape: Shape) {
                 }
             }
         }
+        // The header name matched (checked by the caller): mask whatever the value is.
+        Some(_) if shape == Shape::Named => *value = masked_value(),
         Some(Value::BytesValue(_)) | Some(Value::KvlistValue(_)) if matches!(rule, Rule::All) => {
             *value = masked_value();
         }
@@ -563,7 +597,19 @@ fn unescape_json_string(s: &str) -> String {
                 Some('f') => out.push('\u{c}'),
                 Some('u') => {
                     let hex: String = chars.by_ref().take(4).collect();
-                    match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    let mut code = u32::from_str_radix(&hex, 16).ok();
+                    // A character outside the BMP is a pair: `\ud83d\ude00`.
+                    if let Some(hi @ 0xD800..=0xDBFF) = code {
+                        let mut ahead = chars.clone();
+                        if ahead.next() == Some('\\') && ahead.next() == Some('u') {
+                            let low: String = ahead.by_ref().take(4).collect();
+                            if let Ok(lo @ 0xDC00..=0xDFFF) = u32::from_str_radix(&low, 16) {
+                                code = Some(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
+                                chars = ahead;
+                            }
+                        }
+                    }
+                    match code.and_then(char::from_u32) {
                         Some(ch) => out.push(ch),
                         None => {
                             out.push_str("\\u");
@@ -1116,6 +1162,16 @@ mod tests {
                 "jdbc:sqlserver://db:1433;user=app;password=S3CR3T",
                 "jdbc:sqlserver://db:1433;user=app;password=****",
             ),
+            // Unencoded delimiters in the password.
+            ("postgres://u:p#ss@host/db", "postgres://u:****@host/db"),
+            ("postgres://u:pa/ss@host/db", "postgres://u:****@host/db"),
+            ("mongodb://u:p?w@host/db", "mongodb://u:****@host/db"),
+            ("redis://:a;b@host:6379", "redis://:****@host:6379"),
+            // An `@` in a query value is not the end of the userinfo.
+            (
+                "postgres://u:pa/ss@host/db?email=a@b&x=1",
+                "postgres://u:****@host/db?email=a@b&x=1",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(masked(defaults, "db.connection_string", input), expected);
@@ -1156,6 +1212,46 @@ mod tests {
             masked(&none, "db.connection_string", "redis://:pw@h"),
             "redis://:pw@h"
         );
+    }
+
+    #[test]
+    fn named_values_of_any_type_are_masked() {
+        let mut attrs = vec![
+            KeyValue {
+                key: "http.request.header.authorization".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::BytesValue(b"S3CR3T".to_vec())),
+                }),
+            },
+            KeyValue {
+                key: "http.request.header.x-api-key".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::IntValue(123456)),
+                }),
+            },
+            KeyValue {
+                key: "http.request.header.x-request-id".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::IntValue(7)),
+                }),
+            },
+        ];
+        mask_attributes(&mut attrs, &rules(&[]), 2);
+        let value = |i: usize| attrs[i].value.clone().unwrap().value.unwrap();
+        assert_eq!(value(0), Value::StringValue(MASKED.into()));
+        assert_eq!(value(1), Value::StringValue(MASKED.into()));
+        assert_eq!(value(2), Value::IntValue(7));
+    }
+
+    #[test]
+    fn characters_outside_the_bmp_survive_unwrapping() {
+        let r = rules(&[]);
+        let body = r#""{\"a\":\"\ud83d\ude00 \u00e9\",\"password\":\"x\"}""#;
+        let masked = mask_body(body, &r.request_body);
+        let inner: String = serde_json::from_str(&masked).unwrap();
+        assert_eq!(inner, "{\"a\":\"\u{1F600} \u{e9}\",\"password\":\"****\"}");
+        // A lone high surrogate is kept as written.
+        assert_eq!(unescape_json_string(r"\ud83dx"), "\\ud83dx");
     }
 
     #[test]
