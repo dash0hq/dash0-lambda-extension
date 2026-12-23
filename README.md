@@ -9,6 +9,7 @@ An extension for capturing observability data from AWS Lambda invocations and sh
 - [Configuration](#configuration)
   - [Required](#required)
   - [Optional](#optional)
+  - [Experimental Features](#experimental-features)
   - [Secret Masking](#secret-masking)
 - [Manual Instrumentation](#manual-instrumentation)
 - [Extend Instrumentation](#extend-instrumentation)
@@ -148,6 +149,16 @@ The four `API_GATEWAY` variables below also apply to Application Load Balancer-t
 * `DASH0_JAVA_SDK_SELF_METRICS_ENABLED` - Java only. When set to `true`, exports the OpenTelemetry SDK's self-metrics (`otlp.exporter.seen`, `otlp.exporter.exported`, `queueSize`, `processedSpans`, `processedLogs`). Default: `false`.
 
 * `DASH0_JAVA_RUNTIME_METRICS_ENABLED` - Java only. When set to `true`, exports the JVM runtime metrics (`jvm.*`). Default: `false`.
+
+### Experimental Features
+
+These flags turn on features that are still in development. They are off by default, and their behavior may change between releases.
+
+| Flag | Default | What `true` does | Details |
+|---|---|---|---|
+| `DASH0_NEXT` | `false` | Tracks each invocation's end separately and captures function logs live through the wrapper (the log tee). Needs at least 256 MB of function memory | [`DASH0_NEXT`](#optional) |
+| `DASH0_DISABLE_LOG_TEE` | `false` | With `DASH0_NEXT`, turns the log tee off and collects function logs from the Telemetry API again | [`DASH0_DISABLE_LOG_TEE`](#optional) |
+| `DASH0_MASK_IN_EXTENSION` | `false` | The extension applies the `DASH0_MASK_*` rules to the payload attributes of every runtime when it exports them, after the function has responded | [Masking in the extension](docs/masking.md#masking-in-the-extension-experimental) |
 
 ### Secret Masking
 
