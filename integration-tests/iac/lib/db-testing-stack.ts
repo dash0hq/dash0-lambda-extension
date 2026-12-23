@@ -1,11 +1,13 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as path from 'path';
 import { NODE_CDK_RUNTIMES, PYTHON_CDK_RUNTIMES } from './runtime-utils';
+import { SHARED_DB_EXPORTS } from './shared-db-stack';
 
 export interface DbTestingStackProps extends cdk.NestedStackProps {
   nodeLayer: lambda.ILayerVersion;
@@ -20,12 +22,34 @@ export class DbTestingStack extends cdk.NestedStack {
 
     const prefix = props.prefix;
 
-    const role = new iam.Role(this, 'DbTestingLambdaRole', {
-      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
-      managedPolicies: [
-        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AWSLambdaBasicExecutionRole'),
-      ],
+    const role = iam.Role.fromRoleArn(
+      this,
+      'DbLambdaRole',
+      cdk.Fn.importValue(SHARED_DB_EXPORTS.lambdaRoleArn),
+      { mutable: false },
+    );
+
+    const vpc = ec2.Vpc.fromVpcAttributes(this, 'SharedDbVpc', {
+      vpcId: cdk.Fn.importValue(SHARED_DB_EXPORTS.vpcId),
+      availabilityZones: SHARED_DB_EXPORTS.lambdaSubnetIds.map((_, i) => cdk.Fn.select(i, cdk.Fn.getAzs())),
+      isolatedSubnetIds: SHARED_DB_EXPORTS.lambdaSubnetIds.map(name => cdk.Fn.importValue(name)),
     });
+
+    // Every PR uses the same subnets and security group, so that Lambda can reuse the network
+    // interface instead of creating one per PR.
+    const vpcProps = {
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+      securityGroups: [
+        ec2.SecurityGroup.fromSecurityGroupId(
+          this,
+          'DbLambdaSg',
+          cdk.Fn.importValue(SHARED_DB_EXPORTS.lambdaSecurityGroupId),
+          { mutable: false },
+        ),
+      ],
+      ipv6AllowedForDualStack: true,
+    };
 
     const baseEnvironment = {
       AWS_LAMBDA_EXEC_WRAPPER: '/opt/wrapper',
@@ -66,6 +90,7 @@ export class DbTestingStack extends cdk.NestedStack {
         timeout: cdk.Duration.seconds(30),
         layers: [props.nodeLayer],
         role,
+        ...vpcProps,
         bundling: {
           nodeModules: ['pg'],
         },
@@ -86,6 +111,7 @@ export class DbTestingStack extends cdk.NestedStack {
         timeout: cdk.Duration.seconds(30),
         layers: [props.nodeLayer],
         role,
+        ...vpcProps,
         bundling: {
           nodeModules: ['mysql2'],
         },
@@ -128,6 +154,7 @@ export class DbTestingStack extends cdk.NestedStack {
         timeout: cdk.Duration.seconds(30),
         layers: [props.pythonLayer],
         role,
+        ...vpcProps,
         environment: {
           ...baseEnvironment,
           ...postgresEnv,
@@ -145,6 +172,7 @@ export class DbTestingStack extends cdk.NestedStack {
         timeout: cdk.Duration.seconds(30),
         layers: [props.pythonLayer],
         role,
+        ...vpcProps,
         environment: {
           ...baseEnvironment,
           ...mysqlEnv,
