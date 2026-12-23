@@ -9,6 +9,7 @@ An extension for capturing observability data from AWS Lambda invocations and sh
 - [Configuration](#configuration)
   - [Required](#required)
   - [Optional](#optional)
+  - [Feature Flags](#feature-flags)
   - [Secret Masking](#secret-masking)
 - [Manual Instrumentation](#manual-instrumentation)
 - [Extend Instrumentation](#extend-instrumentation)
@@ -148,6 +149,32 @@ The four `API_GATEWAY` variables below also apply to Application Load Balancer-t
 * `DASH0_JAVA_SDK_SELF_METRICS_ENABLED` - Java only. When set to `true`, exports the OpenTelemetry SDK's self-metrics (`otlp.exporter.seen`, `otlp.exporter.exported`, `queueSize`, `processedSpans`, `processedLogs`). Default: `false`.
 
 * `DASH0_JAVA_RUNTIME_METRICS_ENABLED` - Java only. When set to `true`, exports the JVM runtime metrics (`jvm.*`). Default: `false`.
+
+### Feature Flags
+
+Every setting that turns a feature on or off, with its default. Set a flag to `true` or `false` on the function. The details are in [Optional](#optional) and [Secret Masking](#secret-masking).
+
+| Flag | Default | What `true` does | Status |
+|---|---|---|---|
+| `DASH0_SEND_ON_INVOCATION_END` | `true` | Sends telemetry when the invocation ends; `false` sends it during the next invocation | Stable |
+| `DASH0_CREATE_PAYLOAD_LOG_RECORDS` | `true` | Creates `dash0_payload` log records for the event, the return value and HTTP bodies | Stable |
+| `DASH0_DISABLE_AUTO_INSTRUMENTATION` | `false` | Turns off auto-instrumentation; the extension still creates synthetic spans | Stable |
+| `DASH0_DISABLE_TELEMETRY_TRACES` | `false` | Turns off auto-instrumentation and all synthetic spans | Stable |
+| `DASH0_DISABLE_TELEMETRY_LOG_COLLECTION` | `false` | Stops collecting logs from the Lambda Telemetry API | Stable |
+| `DASH0_DISABLE_TELEMETRY_METRICS` | `false` | Stops emitting the FaaS metrics | Stable |
+| `DASH0_XRAY_TRACES_ENABLED` | `false` | Keeps the X-Ray trace context instead of creating supplementary spans | Stable |
+| `DASH0_ENABLE_API_GATEWAY_SPAN_NAME` | `false` | Names HTTP-triggered handler spans `<method> <route>` | Stable |
+| `DASH0_CAPTURE_API_GATEWAY_QUERY_STRING` | `false` | Captures the query string of API Gateway and ALB requests as `url.query` | Stable |
+| `DASH0_HTTP_4XX_AS_ERROR` | `false` | Marks spans of HTTP-triggered invocations that return 4xx as errors | Stable |
+| `DASH0_MASK_SPAN_ATTRIBUTES` | unset | Masks top-level span attributes by name (also takes a JSON array of patterns) | Stable, opt-in |
+| `DASH0_DISTRO_DEBUG` | `false` | Emits debug logs from tracing and auto-instrumentation | Stable |
+| `DASH0_DISABLE_PYTHON_DEPENDENCY_CHECK` | `false` | Python only. Skips the startup dependency-conflict check | Stable |
+| `DASH0_INSTRUMENT_GRPC_PAYLOADS` | `true` | Python only. Captures gRPC message payloads | Stable |
+| `DASH0_JAVA_SDK_SELF_METRICS_ENABLED` | `false` | Java only. Exports the OpenTelemetry SDK's self-metrics | Stable |
+| `DASH0_JAVA_RUNTIME_METRICS_ENABLED` | `false` | Java only. Exports the JVM runtime metrics | Stable |
+| `DASH0_NEXT` | `false` | Turns on the next invocation tracking and the log tee | Preview |
+| `DASH0_DISABLE_LOG_TEE` | `false` | With `DASH0_NEXT`, turns the log tee off again | Preview |
+| `DASH0_MASK_IN_EXTENSION` | `false` | The extension applies the `DASH0_MASK_*` rules to the payloads of every runtime when it exports them ([details](docs/masking.md#masking-in-the-extension-experimental)) | Experimental |
 
 ### Secret Masking
 
