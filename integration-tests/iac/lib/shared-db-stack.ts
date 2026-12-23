@@ -48,8 +48,6 @@ export class SharedDbStack extends cdk.Stack {
       vpc,
       description: 'Security group for shared RDS instances',
     });
-    rdsSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(5432), 'Allow public PostgreSQL access');
-    rdsSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(3306), 'Allow public MySQL access');
 
     const lambdaSg = new ec2.SecurityGroup(this, 'DbLambdaSg', {
       vpc,
@@ -76,7 +74,7 @@ export class SharedDbStack extends cdk.Stack {
       instanceType: ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MICRO),
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
-      publiclyAccessible: true,
+      publiclyAccessible: false,
       securityGroups: [rdsSg],
       databaseName: 'testdb',
       credentials: rds.Credentials.fromGeneratedSecret('postgres'),
@@ -92,7 +90,7 @@ export class SharedDbStack extends cdk.Stack {
       instanceType: ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MICRO),
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
-      publiclyAccessible: true,
+      publiclyAccessible: false,
       securityGroups: [rdsSg],
       databaseName: 'testdb',
       credentials: rds.Credentials.fromGeneratedSecret('admin'),

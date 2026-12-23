@@ -20,3 +20,5 @@ The `cdk.json` file tells the CDK Toolkit how to execute your app.
 ```bash
 npm run deploy-shared-db
 ```
+
+The databases accept connections only from the DB lambdas, so you can't connect to them from your machine.
