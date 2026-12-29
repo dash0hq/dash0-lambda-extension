@@ -57,9 +57,12 @@ declare global {
     interface ProcessEnv {
       DASH0_DEBUG?: string;
       DASH0_DEBUG_SPANDUMP?: string;
+      DASH0_DISABLE_ESM_HOOK?: string;
       DASH0_EXTENSION_ENDPOINT?: string;
       DASH0_SWITCH_OFF?: string;
       DASH0_TOKEN?: string;
+      OTEL_NODE_DISABLED_INSTRUMENTATIONS?: string;
+      OTEL_NODE_ENABLED_INSTRUMENTATIONS?: string;
     }
   }
 }
@@ -102,6 +105,30 @@ function reportInitError(err: Error) {
   );
 }
 
+const parseInstrumentationList = (raw?: string): Set<string> | undefined => {
+  if (!raw || raw.trim().length === 0) {
+    return undefined;
+  }
+  const entries = raw
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  return entries.length > 0 ? new Set(entries) : undefined;
+};
+
+interface InstrumentationCatalogEntry {
+  name: string;
+  aliases: string[];
+  create: () => {
+    isApplicable: () => boolean;
+    getInstrumentation: () => any;
+    getInstrumentedModules: () => string[];
+  };
+}
+
+const matchesAnyName = (entry: InstrumentationCatalogEntry, names: Set<string>): boolean =>
+  names.has(entry.name) || entry.aliases.some((alias) => names.has(alias));
+
 export const init = async (): Promise<Dash0SdkInitialization> => {
   if (isTraceInitialized) {
     const message =
@@ -128,23 +155,100 @@ export const init = async (): Promise<Dash0SdkInitialization> => {
 
     const ignoredHostnames = [new URL(traceEndpoint).hostname];
 
-    const instrumentationsToInstall = [
-      new Dash0AmqplibInstrumentation(),
-      new Dash0ExpressInstrumentation(),
-      new Dash0GrpcInstrumentation(),
-      new Dash0NestInstrumentation(),
-      new Dash0FastifyInstrumentation(),
-      new Dash0HttpInstrumentation(...ignoredHostnames),
-      new Dash0IORedisInstrumentation(),
-      new Dash0KafkaJsInstrumentation(),
-      new Dash0MongoDBInstrumentation(),
-      new Dash0Mysql2Instrumentation(),
-      new Dash0PgInstrumentation(),
-      new Dash0PrismaInstrumentation(),
-      new Dash0RedisInstrumentation(),
-      new Dash0AwsSdkV3LibInstrumentation(),
-      new Dash0UndiciInstrumentation(),
-    ].filter((i) => i.isApplicable());
+    const instrumentationCatalog: InstrumentationCatalogEntry[] = [
+      {
+        name: 'amqplib',
+        aliases: ['@opentelemetry/instrumentation-amqplib'],
+        create: () => new Dash0AmqplibInstrumentation(),
+      },
+      {
+        name: 'express',
+        aliases: ['opentelemetry-instrumentation-express', '@opentelemetry/instrumentation-express'],
+        create: () => new Dash0ExpressInstrumentation(),
+      },
+      {
+        name: 'grpc',
+        aliases: ['@grpc/grpc-js', '@opentelemetry/instrumentation-grpc'],
+        create: () => new Dash0GrpcInstrumentation(),
+      },
+      {
+        name: 'nestjs-core',
+        aliases: ['nestjs', '@nestjs/core', '@opentelemetry/instrumentation-nestjs-core'],
+        create: () => new Dash0NestInstrumentation(),
+      },
+      {
+        name: 'fastify',
+        aliases: ['@opentelemetry/instrumentation-fastify'],
+        create: () => new Dash0FastifyInstrumentation(),
+      },
+      {
+        name: 'http',
+        aliases: ['https', '@opentelemetry/instrumentation-http'],
+        create: () => new Dash0HttpInstrumentation(...ignoredHostnames),
+      },
+      {
+        name: 'ioredis',
+        aliases: ['@opentelemetry/instrumentation-ioredis'],
+        create: () => new Dash0IORedisInstrumentation(),
+      },
+      {
+        name: 'kafkajs',
+        aliases: ['opentelemetry-instrumentation-kafkajs', '@opentelemetry/instrumentation-kafkajs'],
+        create: () => new Dash0KafkaJsInstrumentation(),
+      },
+      {
+        name: 'mongodb',
+        aliases: ['@opentelemetry/instrumentation-mongodb'],
+        create: () => new Dash0MongoDBInstrumentation(),
+      },
+      {
+        name: 'mysql2',
+        aliases: ['@opentelemetry/instrumentation-mysql2'],
+        create: () => new Dash0Mysql2Instrumentation(),
+      },
+      {
+        name: 'pg',
+        aliases: ['@opentelemetry/instrumentation-pg'],
+        create: () => new Dash0PgInstrumentation(),
+      },
+      {
+        name: 'prisma',
+        aliases: ['@prisma/client', '@prisma/instrumentation'],
+        create: () => new Dash0PrismaInstrumentation(),
+      },
+      {
+        name: 'redis',
+        aliases: ['@opentelemetry/instrumentation-redis'],
+        create: () => new Dash0RedisInstrumentation(),
+      },
+      {
+        name: 'aws-sdk',
+        aliases: ['@opentelemetry/instrumentation-aws-sdk'],
+        create: () => new Dash0AwsSdkV3LibInstrumentation(),
+      },
+      {
+        name: 'undici',
+        aliases: ['fetch', '@opentelemetry/instrumentation-undici'],
+        create: () => new Dash0UndiciInstrumentation(),
+      },
+    ];
+
+    const enabledList = parseInstrumentationList(process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS);
+    const disabledList = parseInstrumentationList(process.env.OTEL_NODE_DISABLED_INSTRUMENTATIONS);
+
+    let selectedCatalog = instrumentationCatalog;
+    if (enabledList) {
+      selectedCatalog = enabledList.has('none')
+        ? []
+        : selectedCatalog.filter((entry) => matchesAnyName(entry, enabledList));
+    }
+    if (disabledList) {
+      selectedCatalog = selectedCatalog.filter((entry) => !matchesAnyName(entry, disabledList));
+    }
+
+    const instrumentationsToInstall = selectedCatalog
+      .map((entry) => entry.create())
+      .filter((i) => i.isApplicable());
 
     /*
      * Register instrumentation globally, so that all tracer providers
