@@ -144,6 +144,12 @@ The four `API_GATEWAY` variables below also apply to Application Load Balancer-t
 
 * `DASH0_HTTP_4XX_AS_ERROR` - When set to `true`, a 4xx `statusCode` returned by an HTTP-triggered invocation (API Gateway, ALB, or a Function URL) marks the span as an error, the same as a 5xx. Off by default, following the OpenTelemetry HTTP semantic conventions. See [Span status](#span-status). Default: `false`.
 
+* `OTEL_NODE_ENABLED_INSTRUMENTATIONS` - Node.js only. Comma-separated list of library instrumentations to enable (for example `http,undici,aws-sdk`), or `none` to disable all library instrumentations while keeping the AWS Lambda handler span active. Accepts short names (`amqplib`, `aws-sdk`, `express`, `fastify`, `grpc`, `http`, `ioredis`, `kafkajs`, `mongodb`, `mysql2`, `nestjs-core`, `pg`, `prisma`, `redis`, `undici`) as well as full package names (such as `@opentelemetry/instrumentation-http`). Unselected instrumentations are neither instantiated nor probed with `require.resolve()`, reducing cold-start overhead. When unset, all applicable instrumentations are enabled.
+
+* `OTEL_NODE_DISABLED_INSTRUMENTATIONS` - Node.js only. Comma-separated list of library instrumentations to skip, using the same short or full package names as `OTEL_NODE_ENABLED_INSTRUMENTATIONS`. When both variables are set, `OTEL_NODE_DISABLED_INSTRUMENTATIONS` is applied after `OTEL_NODE_ENABLED_INSTRUMENTATIONS`.
+
+* `DASH0_DISABLE_ESM_HOOK` - Node.js only. When set to `true`, skips registering `import-in-the-middle` on startup. Useful for CommonJS or pre-bundled functions that do not need ESM module interception and want to reduce cold-start latency. Default: `false`.
+
 * `DASH0_DISABLE_PYTHON_DEPENDENCY_CHECK` - Python only. On startup, the Python distribution checks whether its own dependencies conflict with the versions installed in the function, and skips loading the auto-instrumentation if they do. When set to `true`, that check is skipped and the distribution loads regardless. Use this if the check reports a false positive; note that a real conflict may cause the function to fail at runtime. Default: `false`.
 
 * `DASH0_JAVA_SDK_SELF_METRICS_ENABLED` - Java only. When set to `true`, exports the OpenTelemetry SDK's self-metrics (`otlp.exporter.seen`, `otlp.exporter.exported`, `queueSize`, `processedSpans`, `processedLogs`). Default: `false`.

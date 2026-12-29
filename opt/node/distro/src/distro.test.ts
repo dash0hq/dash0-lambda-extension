@@ -274,6 +274,74 @@ describe('Distro initialization', () => {
     });
   });
 
+  describe('with OTEL_NODE_ENABLED_INSTRUMENTATIONS and OTEL_NODE_DISABLED_INSTRUMENTATIONS', () => {
+    test('disables selected instrumentations without probing them via requireUtils', async () => {
+      await jest.isolateModulesAsync(async () => {
+        process.env.DASH0_TOKEN = DASH0_TOKEN;
+        process.env.OTEL_NODE_DISABLED_INSTRUMENTATIONS =
+          'http, @opentelemetry/instrumentation-undici, express';
+
+        const requireUtils = require('./requireUtils');
+        const canRequireSpy = jest.spyOn(requireUtils, 'canRequireModule');
+
+        const { init } = jest.requireActual('./distro');
+        const { instrumentedModules } = await init;
+
+        expect(instrumentedModules).not.toContain('http');
+        expect(instrumentedModules).not.toContain('fetch');
+        expect(instrumentedModules).not.toContain('express');
+        expect(canRequireSpy).not.toHaveBeenCalledWith('http');
+        expect(canRequireSpy).not.toHaveBeenCalledWith('express');
+      });
+    });
+
+    test('restricts installed instrumentations when OTEL_NODE_ENABLED_INSTRUMENTATIONS is set', async () => {
+      await jest.isolateModulesAsync(async () => {
+        process.env.DASH0_TOKEN = DASH0_TOKEN;
+        process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS = 'http, undici';
+
+        const requireUtils = require('./requireUtils');
+        const canRequireSpy = jest.spyOn(requireUtils, 'canRequireModule');
+
+        const { init } = jest.requireActual('./distro');
+        const { instrumentedModules } = await init;
+
+        expect(instrumentedModules).toEqual(['http', 'fetch']);
+        expect(canRequireSpy).not.toHaveBeenCalledWith('express');
+        expect(canRequireSpy).not.toHaveBeenCalledWith('pg');
+      });
+    });
+
+    test('installs zero library instrumentations when OTEL_NODE_ENABLED_INSTRUMENTATIONS=none', async () => {
+      await jest.isolateModulesAsync(async () => {
+        process.env.DASH0_TOKEN = DASH0_TOKEN;
+        process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS = 'none';
+
+        const requireUtils = require('./requireUtils');
+        const canRequireSpy = jest.spyOn(requireUtils, 'canRequireModule');
+
+        const { init } = jest.requireActual('./distro');
+        const { instrumentedModules } = await init;
+
+        expect(instrumentedModules).toEqual([]);
+        expect(canRequireSpy).not.toHaveBeenCalled();
+      });
+    });
+
+    test('applies OTEL_NODE_DISABLED_INSTRUMENTATIONS after OTEL_NODE_ENABLED_INSTRUMENTATIONS', async () => {
+      await jest.isolateModulesAsync(async () => {
+        process.env.DASH0_TOKEN = DASH0_TOKEN;
+        process.env.OTEL_NODE_ENABLED_INSTRUMENTATIONS = 'http, undici';
+        process.env.OTEL_NODE_DISABLED_INSTRUMENTATIONS = 'undici';
+
+        const { init } = jest.requireActual('./distro');
+        const { instrumentedModules } = await init;
+
+        expect(instrumentedModules).toEqual(['http']);
+      });
+    });
+  });
+
   it('does not invoke console.error', async () => {
     console.error = jest.fn();
 

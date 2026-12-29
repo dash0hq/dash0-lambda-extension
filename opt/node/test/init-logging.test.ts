@@ -44,3 +44,24 @@ it('starts and wraps the handler without logging anything', () => {
   expect(run.stdout.replace(resultLine!, '').trim()).toBe('');
   expect(run.stderr).toBe('');
 });
+
+it('starts and wraps a CJS handler cleanly with DASH0_DISABLE_ESM_HOOK=true and OTEL_NODE_ENABLED_INSTRUMENTATIONS=none', () => {
+  const run = spawnSync(
+    process.execPath,
+    [RUNNER, JSON.stringify({ taskRoot, handler: 'index.handler' })],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DASH0_DISABLE_ESM_HOOK: 'true',
+        OTEL_NODE_ENABLED_INSTRUMENTATIONS: 'none',
+      },
+    }
+  );
+  const resultLine = run.stdout.split('\n').find(l => l.startsWith('RESULT '));
+  const result = JSON.parse(resultLine!.slice('RESULT '.length));
+
+  expect(result.atHandlerExit.map((r: { path: string }) => r.path)).toContain('/v1/traces');
+  expect(run.stdout.replace(resultLine!, '').trim()).toBe('');
+  expect(run.stderr).toBe('');
+});
